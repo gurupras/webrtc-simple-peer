@@ -1,19 +1,17 @@
 import { FakeAudioContext, FakeAudioWorkletNode, FakeMediaStream, FakeMediaTrack } from '@gurupras/test-helpers'
-import { VolumeMeter } from '../src/frontend/volume-meter'
+import { VolumeMeter } from '../src/frontend/volume-meter.js'
+import { describe, test, beforeAll, beforeEach, expect, vi } from 'vitest'
 
 beforeAll(() => {
-  global.AudioContext = FakeAudioContext
-  global.AudioWorkletNode = FakeAudioWorkletNode
+  global.AudioContext = FakeAudioContext as any
+  global.AudioWorkletNode = FakeAudioWorkletNode as any
 })
 
 describe('VolumeMeter', () => {
-  /** @type {VolumeMeter} */
-  let vm
-  let opts
-  /** @type {FakeMediaStream} */
-  let stream
-  /** @type {FakeMediaTrack} */
-  let audioTrack
+  let vm: VolumeMeter
+  let opts: { url: string }
+  let stream: FakeMediaStream
+  let audioTrack: FakeMediaTrack
 
   beforeEach(async () => {
     audioTrack = new FakeMediaTrack()
@@ -32,19 +30,18 @@ describe('VolumeMeter', () => {
       expect(vm.context.audioWorklet.addModule).toHaveBeenCalledWith(opts.url)
     })
     test('Connects input stream --> worklet --> destination', async () => {
-      const spy = jest.spyOn(vm.context, 'createMediaStreamSource')
+      const spy = vi.spyOn(vm.context, 'createMediaStreamSource')
       await vm.start()
       expect(spy).toHaveBeenCalledWith(stream)
-      /** @type {FakeAudioNode} */
-      const micStream = spy.mock.results[0].value
+      const micStream = spy.mock.results[0].value as any // Cast to any as FakeAudioNode might not be directly exposed
       expect(micStream.connect).toHaveBeenCalledWith(vm.node)
       expect(vm.node.connect).toHaveBeenCalledWith(vm.context.destination)
     })
     test('Sets up node.port.onmessage listener to add to volumes array', async () => {
       await vm.start()
-      expect(vm.node.port.onmessage).toBeFunction()
+      expect(vm.node.port.onmessage).toBeInstanceOf(Function)
       const volume = 5
-      vm.node.port.onmessage({ data: { volume } })
+      vm.node.port.onmessage({ data: { volume } } as MessageEvent)
       expect(vm.volumes).toEqual([volume])
     })
   })
@@ -52,7 +49,7 @@ describe('VolumeMeter', () => {
   describe('setUpdateInterval', () => {
     const ms = 300
     test('Posts message to audioWorkletNode', async () => {
-      vm.node = new FakeAudioWorkletNode()
+      vm.node = new FakeAudioWorkletNode() as any
       await vm.setUpdateInterval(ms)
       expect(vm.node.port.postMessage).toHaveBeenCalledWith({ updateIntervalMS: ms })
     })
@@ -81,13 +78,13 @@ describe('VolumeMeter', () => {
       await expect(vm.stop()).toResolve()
     })
     test('Calls node.disconnect', async () => {
-      vm.node = { disconnect: jest.fn() }
+      vm.node = { disconnect: vi.fn() } as any
       await vm.stop()
       expect(vm.node.disconnect).toHaveBeenCalled()
     })
 
     test('Disconnects micStream', async () => {
-      vm.micStream = { disconnect: jest.fn() }
+      vm.micStream = { disconnect: vi.fn() } as any
       await vm.stop()
       expect(vm.micStream.disconnect).toHaveBeenCalled()
     })

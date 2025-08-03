@@ -1,10 +1,16 @@
-
 class VolumeMeter {
+  private mediaStream: MediaStream
+  private context: AudioContext
+  private url: string
+  private volumes: number[]
+  private micStream?: MediaStreamAudioSourceNode
+  _node?: AudioWorkletNode
+
   /**
    *
    * @param {MediaStream} mediaStream
    */
-  constructor (mediaStream, opts = {}) {
+  constructor (mediaStream: MediaStream, opts: { url?: string } = {}) {
     /** @type {MediaStream} */
     this.mediaStream = mediaStream
     /** @type {AudioContext} */
@@ -14,11 +20,22 @@ class VolumeMeter {
     this.volumes = []
   }
 
+  get node () {
+    if (!this._node) {
+      throw new Error('node uninitialized. Was start() called?')
+    }
+    return this._node
+  }
+
+  set node (v) {
+    this._node = v
+  }
+
   async start () {
     await this.context.audioWorklet.addModule(this.url)
 
     const micStream = this.micStream = this.context.createMediaStreamSource(this.mediaStream)
-    const node = this.node = new AudioWorkletNode(this.context, 'volume-meter')
+    const node = this._node = new AudioWorkletNode(this.context, 'volume-meter')
     node.port.onmessage = e => {
       const { data: { volume } } = e
       this.volumes.push(volume)
@@ -28,7 +45,7 @@ class VolumeMeter {
       .connect(this.context.destination)
   }
 
-  async setUpdateInterval (milliseconds) {
+  async setUpdateInterval (milliseconds: number) {
     this.node.port.postMessage({ updateIntervalMS: milliseconds })
   }
 
@@ -42,8 +59,8 @@ class VolumeMeter {
   }
 
   async stop () {
-    if (this.node) {
-      this.node.disconnect()
+    if (this._node) {
+      this._node.disconnect()
     }
     if (this.micStream) {
       this.micStream.disconnect()
@@ -52,6 +69,6 @@ class VolumeMeter {
   }
 }
 
-module.exports = {
+export {
   VolumeMeter
 }

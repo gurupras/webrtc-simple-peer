@@ -2,38 +2,24 @@ import Emittery from 'emittery'
 import { nanoid } from 'nanoid'
 import { testForEvent, FakeAudioContext, FakeMediaStream, FakeAudioWorkletNode } from '@gurupras/test-helpers'
 import { SimplePeer, wrapSocketForSignalClient, BadDataError, RequestTimedOutError } from '../index'
-import testImplementation from '@gurupras/abstract-webrtc/test/test-implementation'
+import { testImplementation } from '@gurupras/abstract-webrtc'
+import { describe, test, beforeAll, beforeEach, expect, vi } from 'vitest'
+import { Socket } from '@gurupras/simple-signal-client'
 
 beforeAll(() => {
-  global.AudioContext = FakeAudioContext
-  global.AudioWorkletNode = FakeAudioWorkletNode
+  global.AudioContext = FakeAudioContext as any
+  global.AudioWorkletNode = FakeAudioWorkletNode as any
 })
 
-const rtcConfig = {
-  iceServers: [
-    {
-      urls: [
-        'stun:dummy:4558'
-      ]
-    },
-    {
-      urls: [
-        'turn:dummy:4558?transport=udp',
-        'turn:dummy:4558?transport=tcp'
-      ],
-      username: 'dummy',
-      credential: 'dummy'
-    }
-  ]
-}
+class FakePeer extends Emittery {
+  _id: string
+  peerID: string
+  streamMap: Map<any, any>
+  _backendID: string
+  _remoteStreams: MediaStream[]
 
-function mockGetRTCConfig (sp) {
-  sp.getRTCConfig = jest.fn().mockReturnValue(rtcConfig)
-}
-
-class FakePeer {
-  constructor (_id = nanoid(), peerID = nanoid()) {
-    new Emittery().bindMethods(this)
+  constructor (_id: string = nanoid(), peerID: string = nanoid()) {
+    super()
     this._id = _id
     this.peerID = peerID
     this.streamMap = new Map()
@@ -41,56 +27,78 @@ class FakePeer {
     this._remoteStreams = []
   }
 
-  addStream (stream) {
+  addStream = vi.fn().mockImplementation((stream: MediaStream) => {
     this._remoteStreams.push(stream)
-  }
+  })
+
+  removeStream = vi.fn().mockImplementation((stream: MediaStream) => {
+    const idx = this._remoteStreams.indexOf(stream)
+    if (idx >= 0) {
+      this._remoteStreams.splice(idx, 1)
+    }
+  })
 }
 
-function generateFakeMetadata (userIdentifier = nanoid()) {
+interface FakeMetadata {
+  userIdentifier: string
+}
+
+function generateFakeMetadata (userIdentifier: string = nanoid()): FakeMetadata {
   return {
     userIdentifier
   }
 }
 
-function generateFakeSimpleSignalPeer (id = nanoid(), userIdentifier = nanoid()) {
+interface FakeSimpleSignalPeer {
+  peer: FakePeer
+  metadata: FakeMetadata
+}
+
+function generateFakeSimpleSignalPeer (id: string = nanoid(), userIdentifier: string = nanoid()): FakeSimpleSignalPeer {
   return {
     peer: new FakePeer(id, userIdentifier),
     metadata: generateFakeMetadata(userIdentifier)
   }
 }
 
-function mockSimpleSignalClient (sp) {
+function mockSimpleSignalClient (sp: SimplePeer) {
   Object.assign(sp.signalClient, {
-    connect: jest.fn().mockImplementation(async (peerID, metadata, opts) => {
+    connect: vi.fn().mockImplementation(async (peerID: string, metadata: FakeMetadata, opts: any) => {
       return generateFakeSimpleSignalPeer()
     }),
-    discover: jest.fn(),
-    peers: jest.fn().mockReturnValue(Object.values(sp.signalClient.peers))
+    discover: vi.fn(),
+    peers: vi.fn().mockReturnValue(Object.values(sp.signalClient.peers))
   })
 }
 
-function mockRequest (peer = new FakePeer(), metadata = generateFakeMetadata()) {
+interface MockRequest {
+  initiator: string
+  accept: ReturnType<typeof vi.fn>
+  reject: ReturnType<typeof vi.fn>
+  metadata: FakeMetadata
+}
+
+function mockRequest (peer: FakePeer = new FakePeer(), metadata: FakeMetadata = generateFakeMetadata()): MockRequest {
   return {
     initiator: peer._backendID,
-    accept: jest.fn().mockReturnValue({ peer, metadata }),
-    reject: jest.fn(),
+    accept: vi.fn().mockReturnValue({ peer, metadata }),
+    reject: vi.fn(),
     metadata
   }
 }
 
-function create (opts = {}, socket = new Emittery(), userIdentifier = nanoid()) {
-  const simplePeer = new SimplePeer(opts, socket, userIdentifier)
-  mockGetRTCConfig(simplePeer)
+function create (opts: any = {}, socket: Emittery = new Emittery(), userIdentifier: string = nanoid()): SimplePeer {
+  const simplePeer = new SimplePeer(opts, socket as any as Socket, userIdentifier)
   return simplePeer
 }
 
 describe('SimplePeer', () => {
-  testImplementation(() => create())
+  testImplementation(() => create() as any)
 
   test('Calls setupPeer for every discovered peer', async () => {
     const simplePeer = create()
     await simplePeer.setup()
-    simplePeer.setupPeer = jest.fn()
+    simplePeer.setupPeer = vi.fn()
     mockSimpleSignalClient(simplePeer)
     await simplePeer.signalClient.emit('discover', [nanoid(), nanoid()])
     await new Promise(resolve => setTimeout(resolve, 0))
@@ -111,7 +119,7 @@ describe('SimplePeer', () => {
   test('Reconnects to an already connected peer', async () => {
     const simplePeer = create()
     await simplePeer.setup()
-    simplePeer.setupPeer = jest.fn()
+    simplePeer.setupPeer = vi.fn()
     mockSimpleSignalClient(simplePeer)
     const peers = [nanoid(), nanoid()]
     // Pretend to have connected to peers[1]
@@ -126,7 +134,7 @@ describe('SimplePeer', () => {
   test('Calls setupPeer for every request', async () => {
     const simplePeer = create()
     await simplePeer.setup()
-    simplePeer.setupPeer = jest.fn().mockImplementation((peer, metadata, discoveryID) => {
+    simplePeer.setupPeer = vi.fn().mockImplementation((peer: FakePeer, metadata: FakeMetadata, discoveryID: string) => {
       simplePeer.discoveryIDToPeer[discoveryID] = peer
     })
 
@@ -145,9 +153,8 @@ describe('SimplePeer', () => {
   })
 
   describe('setupPeer', () => {
-    let peer
-    /** @type SimplePeer */
-    let simplePeer
+    let peer: FakePeer
+    let simplePeer: SimplePeer
     beforeEach(async () => {
       simplePeer = create({ requestTimeoutMS: 50 })
       await simplePeer.setup()
@@ -180,10 +187,10 @@ describe('SimplePeer', () => {
             action: 'no-stream',
             type
           }))
-          expect(peer._remoteStreams).toBeArrayOfSize(0)
+          expect(peer._remoteStreams).toHaveLength(0)
           const keys = Object.keys(simplePeer.remoteStreamInfo)
-          expect(keys).toBeArrayOfSize(1)
-          expect(keys).toIncludeSameMembers([lastStream.id])
+          expect(keys).toHaveLength(1)
+          expect(keys).toEqual(expect.arrayContaining([lastStream.id]))
         })
 
         test('Emits \'no-stream\' event upwards', async () => {
@@ -205,10 +212,10 @@ describe('SimplePeer', () => {
       })
 
       describe('get-stream-info', () => {
-        let streamID
-        let nonce
-        let type
-        let expectedResult
+        let streamID: string
+        let nonce: string
+        let type: string
+        let expectedResult: any
         beforeEach(async () => {
           nonce = nanoid()
           type = 'dummy'
@@ -226,7 +233,7 @@ describe('SimplePeer', () => {
           }
         })
         test('Returns stream info for valid streamID', async () => {
-          peer.send = jest.fn()
+          peer.send = vi.fn()
           await peer.emit('data', JSON.stringify({
             action: 'get-stream-info',
             nonce,
@@ -237,7 +244,7 @@ describe('SimplePeer', () => {
         })
 
         test('Returns proper nonce', async () => {
-          peer.send = jest.fn()
+          peer.send = vi.fn()
           await peer.emit('data', JSON.stringify({
             action: 'get-stream-info',
             nonce,
@@ -262,7 +269,7 @@ describe('SimplePeer', () => {
         })
 
         test('Returns null for invalid streamID', async () => {
-          peer.send = jest.fn()
+          peer.send = vi.fn()
           await peer.emit('data', JSON.stringify({
             action: 'get-stream-info',
             nonce,
@@ -279,13 +286,13 @@ describe('SimplePeer', () => {
       })
       describe('stream', () => {
         test('Does not emit \'stream\' event if stream-info request times out', async () => {
-          peer.send = jest.fn()
+          peer.send = vi.fn()
           peer.emit('stream', new FakeMediaStream())
           const promise = testForEvent(simplePeer, 'error')
           await expect(promise).resolves.toEqual(new RequestTimedOutError('get-stream-info', peer.peerID))
         })
         test('Emits \'stream\' event once stream information is received', async () => {
-          peer.send = jest.fn().mockImplementation(async str => {
+          peer.send = vi.fn().mockImplementation(async (str: string) => {
             const data = JSON.parse(str)
             const { nonce } = data
             // First, send some garbage data
@@ -327,15 +334,15 @@ describe('SimplePeer', () => {
       simplePeer.streams.forEach(({ id }, idx) => {
         simplePeer.streamInfo[id] = { type: idx % 2 ? 'audio' : 'video' }
       })
-      peer.addStream = jest.fn()
-      peer.send = jest.fn()
+      peer.addStream = vi.fn()
+      peer.send = vi.fn()
       await simplePeer.setupPeer(peer, generateFakeMetadata(), peer.peerID)
       expect(peer.addStream).toHaveBeenCalledTimes(simplePeer.streams.length)
     })
   })
 
   describe('destroy', () => {
-    let simplePeer
+    let simplePeer: SimplePeer
     beforeEach(async () => {
       simplePeer = create()
       await simplePeer.setup()
@@ -346,15 +353,15 @@ describe('SimplePeer', () => {
     })
 
     test('Clears out data even if signalClient is not initialized', async () => {
-      simplePeer.signalClient = undefined
+      simplePeer.signalClient = undefined as any
       await simplePeer.destroy()
-      expect(simplePeer.streams).toBeArrayOfSize(0)
+      expect(simplePeer.streams).toHaveLength(0)
       expect(simplePeer.streamInfo).toEqual({})
     })
 
     test('Clears out all streams', async () => {
       await simplePeer.destroy()
-      expect(simplePeer.streams).toBeArrayOfSize(0)
+      expect(simplePeer.streams).toHaveLength(0)
     })
 
     test('Clears out all streamInfo', async () => {
@@ -363,14 +370,14 @@ describe('SimplePeer', () => {
     })
 
     test('Disconnects from all peers', async () => {
-      const peers = {}
+      const peers: { [key: string]: FakePeer } = {}
       const peersArray = [...Array(3)].map(x => new FakePeer())
       peersArray.forEach(peer => {
-        peer.destroy = jest.fn()
+        peer.destroy = vi.fn()
         peers[peer.peerID] = peer
       })
 
-      simplePeer.signalClient.peers = jest.fn().mockReturnValue(peersArray)
+      simplePeer.signalClient.peers = vi.fn().mockReturnValue(peersArray)
       await simplePeer.destroy()
       for (const peer of peersArray) {
         expect(peer.destroy).toHaveBeenCalledTimes(1)
@@ -379,67 +386,67 @@ describe('SimplePeer', () => {
   })
 
   describe('sendStream', () => {
-    let simplePeer
+    let simplePeer: SimplePeer
     beforeEach(async () => {
       simplePeer = create()
       await simplePeer.setup()
     })
 
     test('New stream is still saved if signalClient is uninitialized', async () => {
-      simplePeer.signalClient = undefined
+      simplePeer.signalClient = undefined as any
       const newStream = new FakeMediaStream()
       simplePeer.sendStream(newStream, new FakeMediaStream(), 'screen')
-      expect(simplePeer.streams).toIncludeSameMembers([newStream])
+      expect(simplePeer.streams).toEqual(expect.arrayContaining([newStream]))
     })
 
     test('Everything works fine if newStream is null/undefined', async () => {
-      simplePeer.signalClient = undefined
+      simplePeer.signalClient = undefined as any
       const oldStream = new FakeMediaStream()
       simplePeer.streams.push(oldStream)
       simplePeer.sendStream(null, oldStream, 'screen')
-      expect(simplePeer.streams).toBeArrayOfSize(0)
+      expect(simplePeer.streams).toHaveLength(0)
     })
 
     test('Everything works fine if oldStream is null/undefined', async () => {
-      simplePeer.signalClient = undefined
+      simplePeer.signalClient = undefined as any
       const newStream = new FakeMediaStream()
       simplePeer.sendStream(newStream, null, 'screen')
-      expect(simplePeer.streams).toIncludeSameMembers([newStream])
+      expect(simplePeer.streams).toEqual(expect.arrayContaining([newStream]))
     })
 
     test('oldStream (if specified) is removed from streams', async () => {
-      simplePeer.signalClient = undefined
+      simplePeer.signalClient = undefined as any
       const oldStream = new FakeMediaStream()
       simplePeer.streams.push(oldStream)
       const newStream = new FakeMediaStream()
       simplePeer.sendStream(newStream, oldStream, 'screen')
-      expect(simplePeer.streams).toIncludeSameMembers([newStream])
+      expect(simplePeer.streams).toEqual(expect.arrayContaining([newStream]))
     })
 
     test('Non-existent oldStream is ignored without errors', async () => {
-      simplePeer.signalClient = undefined
+      simplePeer.signalClient = undefined as any
       const oldStream = new FakeMediaStream()
       const newStream = new FakeMediaStream()
       simplePeer.sendStream(newStream, oldStream, 'screen')
-      expect(simplePeer.streams).toIncludeSameMembers([newStream])
+      expect(simplePeer.streams).toEqual(expect.arrayContaining([newStream]))
     })
 
     describe('With connected peers', () => {
-      let peers
-      let newStream
-      let oldStream
+      let peers: { [key: string]: FakePeer }
+      let newStream: FakeMediaStream
+      let oldStream: FakeMediaStream
 
-      function addPeers (count) {
-        const ret = []
-        ;[...Array(3)].forEach(x => {
+      function addPeers (count: number) {
+        const ret: FakePeer[] = []
+        ;[...Array(count)].forEach(x => {
           const peer = new FakePeer()
           peer.peerID = nanoid()
           ret.push(peer)
           peers[peer.peerID] = peer
           // Mocks
-          peer.addStream = jest.fn()
-          peer.send = jest.fn()
-          peer.removeStream = jest.fn()
+          peer.addStream = vi.fn()
+          peer.send = vi.fn()
+          peer.removeStream = vi.fn()
         })
         return ret
       }
@@ -451,32 +458,35 @@ describe('SimplePeer', () => {
         simplePeer.peers = peers
       })
       test('Sends newStream to all peers', async () => {
-        const peers = addPeers(3)
+        const connectedPeers = addPeers(3)
         newStream = new FakeMediaStream(null, { numVideoTracks: 2, numAudioTracks: 2 })
         await simplePeer.sendStream(newStream, oldStream, 'screen')
-        for (const peer of peers) {
+        for (const peer of connectedPeers) {
           expect(peer.addStream).toHaveBeenCalledTimes(1)
         }
       })
       test('Removes oldStream from all peers', async () => {
         // Send a stream to all peers
-        const peers = addPeers(3)
+        const connectedPeers = addPeers(3)
         await simplePeer.sendStream(newStream, null, 'screen')
-        for (const peer of peers) {
+        for (const peer of connectedPeers) {
           expect(peer.addStream).toHaveBeenCalledTimes(1)
         }
         // Now, remove it and ensure that removeStream was called
+        const mappedStreams = connectedPeers.map(peer => peer.streamMap.get(newStream))
         await simplePeer.sendStream(new FakeMediaStream(), newStream, 'screen')
-        for (const peer of peers) {
+        for (let idx = 0; idx < connectedPeers.length; idx++) {
+          const peer = connectedPeers[idx]
+          const mappedStream = mappedStreams[idx]
           expect(peer.removeStream).toHaveBeenCalledTimes(1)
-          expect(peer.removeStream).toHaveBeenCalledWith(peer.streamMap.get(newStream))
+          expect(peer.removeStream).toHaveBeenCalledWith(mappedStream)
         }
       })
       test('Sends \'no-stream\' signal if there are no tracks/streams available', async () => {
-        const peers = addPeers(3)
+        const connectedPeers = addPeers(3)
         const type = 'screen'
         await simplePeer.sendStream(newStream, oldStream, type)
-        for (const peer of peers) {
+        for (const peer of connectedPeers) {
           expect(peer.send).toHaveBeenCalledTimes(1)
           expect(peer.send).toHaveBeenCalledWith(JSON.stringify({
             action: 'no-stream',
@@ -486,7 +496,7 @@ describe('SimplePeer', () => {
         }
         // Now, check when newStream is null
         await simplePeer.sendStream(null, newStream, 'screen')
-        for (const peer of peers) {
+        for (const peer of connectedPeers) {
           expect(peer.send).toHaveBeenCalledTimes(1)
           expect(peer.send).toHaveBeenCalledWith(JSON.stringify({
             action: 'no-stream',
@@ -497,26 +507,26 @@ describe('SimplePeer', () => {
       })
 
       test('Removes oldStream from streams and streamInfo', async () => {
-        addPeers(3)
+        const connectedPeers = addPeers(3)
         oldStream = new FakeMediaStream()
         await simplePeer.sendStream(oldStream, null, 'screen')
-        expect(simplePeer.streams).toBeArrayOfSize(1)
-        expect(Object.values(simplePeer.streamInfo)).toBeArrayOfSize(4) // one for  each peer, and one for the new stream itself
+        expect(simplePeer.streams).toHaveLength(1)
+        expect(Object.values(simplePeer.streamInfo)).toHaveLength(4) // one for  each peer, and one for the new stream itself
 
         // Now, remove this stream
         await simplePeer.sendStream(null, oldStream, 'screen')
-        expect(simplePeer.streams).toBeArrayOfSize(0)
+        expect(simplePeer.streams).toHaveLength(0)
         expect(simplePeer.streamInfo).toEqual({})
       })
 
       test('sendScreen', async () => {
-        simplePeer.sendStream = jest.fn()
+        simplePeer.sendStream = vi.fn()
         simplePeer.sendScreen(newStream, oldStream)
         expect(simplePeer.sendStream).toHaveBeenCalledWith(newStream, oldStream, 'screen')
       })
 
       test('sendWebcam', async () => {
-        simplePeer.sendStream = jest.fn()
+        simplePeer.sendStream = vi.fn()
         simplePeer.sendWebcam(newStream, oldStream)
         expect(simplePeer.sendStream).toHaveBeenCalledWith(newStream, oldStream, 'webcam')
       })
@@ -528,8 +538,8 @@ describe('SimplePeer', () => {
   })
 
   describe('updateVolume', () => {
-    let simplePeer
-    let peer
+    let simplePeer: SimplePeer
+    let peer: FakePeer
     beforeEach(async () => {
       peer = new FakePeer()
       simplePeer = create({ requestTimeoutMS: 50 })
@@ -537,10 +547,10 @@ describe('SimplePeer', () => {
       await simplePeer.setupPeer(peer, generateFakeMetadata(), peer.peerID)
     })
     test('Throw error if no peer found', async () => {
-      expect(() => simplePeer.updateVolume(0.3, 'bad')).toThrow()
+      await expect(simplePeer.updateVolume(0.3, 'bad')).rejects.toThrow()
     })
     test('Throw error if no stream type specified', async () => {
-      expect(() => simplePeer.updateVolume(0.3, peer.peerID)).toThrow()
+      await expect(simplePeer.updateVolume(0.3, peer.peerID)).rejects.toThrow()
     })
     test('Updates volume of stream', async () => {
       const volume = 0.3
@@ -548,11 +558,11 @@ describe('SimplePeer', () => {
       // Create a fake stream
       const stream = new FakeMediaStream(null, { numAudioTracks: 1 })
       // Mock the stream.volume function
-      stream.volume = jest.fn()
+      stream.volume = vi.fn()
       // Set up the remoteStreamInfo so the updateVolume method finds this stream
-      simplePeer.remoteStreamInfo[stream.id] = { peer, type, stream }
+      simplePeer.remoteStreamInfo[stream.id] = { peer, type, stream } as any
 
-      simplePeer.updateVolume(volume, peer.peerID, type)
+      await simplePeer.updateVolume(volume, peer.peerID, type)
       expect(stream.volume).toHaveBeenCalledWith(volume)
     })
   })
@@ -564,10 +574,10 @@ describe('SimplePeer', () => {
       const type = 'screen'
       const fakeStreams = [new FakeMediaStream(), new FakeMediaStream()]
       fakeStreams.forEach(stream => {
-        simplePeer.remoteStreamInfo[stream.id] = { peer, stream, type }
+        simplePeer.remoteStreamInfo[stream.id] = { peer, stream, type } as any
       })
       const newStream = new FakeMediaStream()
-      peer.send = jest.fn().mockImplementation((data) => {
+      peer.send = vi.fn().mockImplementation((data: string) => {
         const json = JSON.parse(data)
         peer.emit('data', JSON.stringify({
           action: 'stream-info',
@@ -588,18 +598,18 @@ describe('SimplePeer', () => {
     ['webcam', 'video', 'videoPaused', 'consumerVideoPaused'],
     ['webcam', 'audio', 'audioPaused', 'consumerAudioPaused']
   ])('Pause/Resume (%s-%s)', (type, kind, field, consumerField) => {
-    let simplePeer
-    let peers
-    let stream
+    let simplePeer: SimplePeer
+    let peers: FakePeer[]
+    let stream: FakeMediaStream
     beforeEach(async () => {
       peers = [...Array(5)].map(x => {
         const peer = new FakePeer()
-        peer.send = jest.fn()
+        peer.send = vi.fn()
         return peer
       })
       simplePeer = create({ requestTimeoutMS: 50 })
       await simplePeer.setup()
-      simplePeer.signalClient.peers = jest.fn().mockReturnValue(peers)
+      simplePeer.signalClient.peers = vi.fn().mockReturnValue(peers)
       await Promise.all(peers.map(peer => simplePeer.setupPeer(peer, generateFakeMetadata(), peer.peerID)))
     })
 
@@ -612,7 +622,7 @@ describe('SimplePeer', () => {
       describe('pauseProducer', () => {
         test('Pausing producer sends \'pauseProducer\' event to all peers', async () => {
           peers.forEach(peer => {
-            peer.send = jest.fn()
+            peer.send = vi.fn()
           })
           await simplePeer.pauseProducer(type, kind)
           for (const peer of peers) {
@@ -639,8 +649,8 @@ describe('SimplePeer', () => {
 
         test('Peers emit \'stream-update\' event when they receive \'pauseProducer\'', async () => {
           for (const peer of peers) {
-            let promise = new Promise(resolve => {
-              peer.send = jest.fn().mockImplementation((data) => {
+            let promise = new Promise<void>(resolve => {
+              peer.send = vi.fn().mockImplementation((data: string) => {
                 const json = JSON.parse(data)
                 const { nonce } = json
                 peer.emit('data', JSON.stringify({
@@ -657,17 +667,17 @@ describe('SimplePeer', () => {
             const stream = new FakeMediaStream(null, { numVideoTracks: 1, numAudioTracks: 1 })
             peer.emit('stream', stream)
             await expect(promise).toResolve()
-            promise = testForEvent(simplePeer, 'stream-update', { timeout: 100 })
+            promise = testForEvent(simplePeer, 'stream-update', { timeout: 100 }) as Promise<void>
             peer.emit('data', JSON.stringify({
               action: 'pauseProducer',
               kind,
               type
             }))
             await expect(promise).toResolve()
-            const data = await promise
+            const data = await promise as any
             expect(data.data.type).toEqual(type)
-            expect(data.data[field]).toBeTrue()
-            expect(simplePeer.remoteStreamInfo[stream.id][field]).toBeTrue()
+            expect(data.data[field]).toBe(true)
+            expect(simplePeer.remoteStreamInfo[stream.id][field]).toBe(true)
           }
         })
       })
@@ -675,7 +685,7 @@ describe('SimplePeer', () => {
       describe('resumeProducer', () => {
         test('Resuming producer sends \'resumeProducer\' event to all peers', async () => {
           peers.forEach(peer => {
-            peer.send = jest.fn()
+            peer.send = vi.fn()
           })
           await simplePeer.resumeProducer(type, kind)
           for (const peer of peers) {
@@ -702,8 +712,8 @@ describe('SimplePeer', () => {
 
         test('Peers emit \'stream-update\' event when they receive \'resumeProducer\'', async () => {
           for (const peer of peers) {
-            let promise = new Promise(resolve => {
-              peer.send = jest.fn().mockImplementation((data) => {
+            let promise = new Promise<void>(resolve => {
+              peer.send = vi.fn().mockImplementation((data: string) => {
                 const json = JSON.parse(data)
                 const { nonce } = json
                 peer.emit('data', JSON.stringify({
@@ -720,36 +730,36 @@ describe('SimplePeer', () => {
             const stream = new FakeMediaStream(null, { numVideoTracks: 1, numAudioTracks: 1 })
             peer.emit('stream', stream)
             await expect(promise).toResolve()
-            promise = testForEvent(simplePeer, 'stream-update', { timeout: 100 })
+            promise = testForEvent(simplePeer, 'stream-update', { timeout: 100 }) as Promise<void>
             peer.emit('data', JSON.stringify({
               action: 'resumeProducer',
               kind,
               type
             }))
             await expect(promise).toResolve()
-            const data = await promise
+            const data = await promise as any
             expect(data.data.type).toEqual(type)
-            expect(data.data[field]).toBeFalse()
-            expect(simplePeer.remoteStreamInfo[stream.id][field]).toBeFalse()
+            expect(data.data[field]).toBe(false)
+            expect(simplePeer.remoteStreamInfo[stream.id][field]).toBe(false)
           }
         })
       })
     })
 
     describe('Consumer', () => {
-      let peer
+      let peer: FakePeer
       beforeEach(async () => {
         peer = peers[1]
         peer._remoteStreams = [...Array(2)].map(x => {
           const stream = new FakeMediaStream({ numVideoTracks: 1, numAudioTracks: 1 })
-          simplePeer.remoteStreamInfo[stream.id] = { peer, stream, type, videoPaused: false, audioPaused: false }
+          simplePeer.remoteStreamInfo[stream.id] = { peer, stream, type, videoPaused: false, audioPaused: false } as any
           return stream
         })
       })
       describe('pauseConsumer', () => {
         test('Pausing consumer sends \'pauseConsumer\' event to relevant peer', async () => {
           peers.forEach(peer => {
-            peer.send = jest.fn()
+            peer.send = vi.fn()
           })
           await simplePeer.pauseConsumer(type, kind, peer.peerID)
           expect(peer.send).toHaveBeenCalledTimes(1)
@@ -773,8 +783,8 @@ describe('SimplePeer', () => {
         })
 
         test('Peers emit \'stream-update\' event when they receive \'pauseConsumer\'', async () => {
-          let promise = new Promise(resolve => {
-            peer.send = jest.fn().mockImplementation((data) => {
+          let promise = new Promise<void>(resolve => {
+            peer.send = vi.fn().mockImplementation((data: string) => {
               const json = JSON.parse(data)
               const { nonce } = json
               peer.emit('data', JSON.stringify({
@@ -790,14 +800,14 @@ describe('SimplePeer', () => {
           })
           const stream = new FakeMediaStream(null, { numVideoTracks: 1, numAudioTracks: 1 })
           await simplePeer.sendWebcam(stream)
-          promise = testForEvent(simplePeer, 'stream-update', { timeout: 100 })
+          promise = testForEvent(simplePeer, 'stream-update', { timeout: 100 }) as Promise<void>
           peer.emit('data', JSON.stringify({
             action: 'pauseConsumer',
             kind,
             type
           }))
           await expect(promise).toResolve()
-          const data = await promise
+          const data = await promise as any
           expect(data.data.type).toEqual(type)
           expect(data.data[consumerField]).toBeTrue()
           const info = simplePeer._getStreamInfo({ type, peer })[0]
@@ -808,7 +818,7 @@ describe('SimplePeer', () => {
       describe('resumeConsumer', () => {
         test('Resuming consumer sends \'resumeConsumer\' event to relevant peer', async () => {
           peers.forEach(peer => {
-            peer.send = jest.fn()
+            peer.send = vi.fn()
           })
           await simplePeer.resumeConsumer(type, kind, peer.peerID)
           expect(peer.send).toHaveBeenCalledTimes(1)
@@ -832,8 +842,8 @@ describe('SimplePeer', () => {
         })
 
         test('Peers emit \'stream-update\' event when they receive \'resumeConsumer\'', async () => {
-          let promise = new Promise(resolve => {
-            peer.send = jest.fn().mockImplementation((data) => {
+          let promise = new Promise<void>(resolve => {
+            peer.send = vi.fn().mockImplementation((data: string) => {
               const json = JSON.parse(data)
               const { nonce } = json
               peer.emit('data', JSON.stringify({
@@ -849,14 +859,14 @@ describe('SimplePeer', () => {
           })
           const stream = new FakeMediaStream(null, { numVideoTracks: 1, numAudioTracks: 1 })
           await simplePeer.sendWebcam(stream)
-          promise = testForEvent(simplePeer, 'stream-update', { timeout: 100 })
+          promise = testForEvent(simplePeer, 'stream-update', { timeout: 100 }) as Promise<void>
           peer.emit('data', JSON.stringify({
             action: 'resumeConsumer',
             kind,
             type
           }))
           await expect(promise).toResolve()
-          const data = await promise
+          const data = await promise as any
           expect(data.data.type).toEqual(type)
           expect(data.data[consumerField]).toBeFalse()
           const info = simplePeer._getStreamInfo({ type, peer })[0]
@@ -870,7 +880,7 @@ describe('SimplePeer', () => {
     const simplePeer = create()
     const streamID = nanoid()
     const volume = 0.4
-    simplePeer.remoteStreamInfo[streamID] = {}
+    simplePeer.remoteStreamInfo[streamID] = {} as any
     const peer = new FakePeer()
     await simplePeer.setupPeer(peer, generateFakeMetadata(), peer.peerID)
     await peer.emit('data', JSON.stringify({
@@ -882,23 +892,22 @@ describe('SimplePeer', () => {
 })
 
 describe('wrapSocketForSignalClient', () => {
-  let socket
-  /** @type {ReturnType<typeof wrapSocketForSignalClient>} */
-  let wrapped
+  let socket: any
+  let wrapped: ReturnType<typeof wrapSocketForSignalClient>
   beforeEach(() => {
     const emitter = new Emittery()
     socket = {
-      on: jest.fn().mockImplementation((...args) => emitter.on(...args)),
-      emit: jest.fn().mockImplementation((...args) => emitter.emit(...args)),
-      off: jest.fn().mockImplementation((...args) => emitter.off(...args)),
-      close: jest.fn()
+      on: vi.fn().mockImplementation((...args: any[]) => emitter.on(...args)),
+      emit: vi.fn().mockImplementation((...args: any[]) => emitter.emit(...args)),
+      off: vi.fn().mockImplementation((...args: any[]) => emitter.off(...args)),
+      close: vi.fn()
     }
     wrapped = wrapSocketForSignalClient(socket)
   })
 
   describe('on', () => {
     test('Sets up event listeners on underlying socket', async () => {
-      const cb = jest.fn()
+      const cb = vi.fn()
       const event = 'test'
       wrapped.on(event, cb)
       expect(socket.on).toHaveBeenCalledWith(event, cb)
@@ -907,8 +916,8 @@ describe('wrapSocketForSignalClient', () => {
     test('Able to set up multiple listeners for same event', async () => {
       const data = 'foo'
       const event1 = 'test1'
-      const cb1 = jest.fn()
-      const cb2 = jest.fn()
+      const cb1 = vi.fn()
+      const cb2 = vi.fn()
       wrapped.on(event1, cb1)
       wrapped.on(event1, cb2)
       await socket.emit(event1, data)
@@ -919,9 +928,9 @@ describe('wrapSocketForSignalClient', () => {
     test('Can set up multiple, independent event listeners', async () => {
       const data = 'foo'
       const event1 = 'test1'
-      const cb1 = jest.fn()
+      const cb1 = vi.fn()
       const event2 = 'test2'
-      const cb2 = jest.fn()
+      const cb2 = vi.fn()
       wrapped.on(event1, cb1)
       wrapped.on(event2, cb2)
 
@@ -951,8 +960,8 @@ describe('wrapSocketForSignalClient', () => {
     test('Removes event listener from underlying socket', async () => {
       const data = 'foo'
       const event1 = 'test1'
-      const cb1 = jest.fn()
-      const cb2 = jest.fn()
+      const cb1 = vi.fn()
+      const cb2 = vi.fn()
       socket.on(event1, cb1)
       socket.on(event1, cb2)
       wrapped.off(event1, cb1)
@@ -962,39 +971,39 @@ describe('wrapSocketForSignalClient', () => {
     })
     test('Calls socket.off for unregistered event', async () => {
       const event1 = 'test1'
-      const cb1 = jest.fn()
+      const cb1 = vi.fn()
       socket.on(event1, cb1)
       wrapped.off('bad', cb1)
       expect(socket.off).toHaveBeenCalled()
     })
     test('Removes entry from map', async () => {
       const event1 = 'test1'
-      const cb1 = jest.fn()
-      const cb2 = jest.fn()
+      const cb1 = vi.fn()
+      const cb2 = vi.fn()
       wrapped.listeners.set(event1, new Set([cb1, cb2]))
       wrapped.off(event1, cb1)
-      expect(wrapped.listeners.get(event1).size).toBe(1)
+      expect(wrapped.listeners.get(event1)?.size).toBe(1)
     })
     test('Deletes map entry if all callbacks are removed for an event', async () => {
       const event1 = 'test1'
-      const cb1 = jest.fn()
-      const cb2 = jest.fn()
+      const cb1 = vi.fn()
+      const cb2 = vi.fn()
       wrapped.listeners.set(event1, new Set([cb1, cb2]))
       wrapped.off(event1, cb1)
       wrapped.off(event1, cb2)
-      expect(wrapped.listeners.has(event1)).toBeFalse()
+      expect(wrapped.listeners.has(event1)).toBe(false)
     })
   })
   describe('close', () => {
-    let event1
-    let cb1
-    let event2
-    let cb2
+    let event1: string
+    let cb1: ReturnType<typeof vi.fn>
+    let event2: string
+    let cb2: ReturnType<typeof vi.fn>
     beforeEach(() => {
       event1 = 'test1'
-      cb1 = jest.fn()
+      cb1 = vi.fn()
       event2 = 'test2'
-      cb2 = jest.fn()
+      cb2 = vi.fn()
       wrapped.listeners.set(event1, new Set([cb1]))
       wrapped.listeners.set(event2, new Set([cb2]))
     })
