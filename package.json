@@ -1,6 +1,6 @@
 {
   "name": "@gurupras/webrtc-simple-peer",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "description": "A simple-peer implementation of AbstractWebRTC",
   "main": "./dist/frontend/simple-peer/simple-peer.cjs",
   "module": "./dist/frontend/simple-peer/simple-peer.js",
@@ -37,7 +37,7 @@
     "vitest": "^3.2.4"
   },
   "dependencies": {
-    "@gurupras/abstract-webrtc": "^0.8.1",
+    "@gurupras/abstract-webrtc": "^0.9.1",
     "@gurupras/simple-signal-client": "^4.0.0",
     "@gurupras/simple-signal-server": "^4.0.0",
     "async-lock": "^1.3.2",

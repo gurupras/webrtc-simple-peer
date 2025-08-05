@@ -2,7 +2,7 @@ import Emittery from 'emittery'
 import { nanoid } from 'nanoid'
 import { testForEvent, FakeAudioContext, FakeMediaStream, FakeAudioWorkletNode } from '@gurupras/test-helpers'
 import { SimplePeer, wrapSocketForSignalClient, BadDataError, RequestTimedOutError } from '../index'
-import { testImplementation } from '@gurupras/abstract-webrtc'
+import { testImplementation } from '@gurupras/abstract-webrtc/dist/test-implementation.js'
 import { describe, test, beforeAll, beforeEach, expect, vi } from 'vitest'
 import { Socket } from '@gurupras/simple-signal-client'
 
