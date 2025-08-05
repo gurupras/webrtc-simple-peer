@@ -1,4 +1,4 @@
-import SignalServer from '@gurupras/simple-signal-server'
+import { SimpleSignalServer as SignalServer } from '@gurupras/simple-signal-server'
 // @ts-ignore
 import debugLogger from 'debug-logger'
 // @ts-ignore
