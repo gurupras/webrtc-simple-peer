@@ -56,6 +56,6 @@
       "import": "./dist/frontend/simple-peer/simple-peer.js",
       "require": "./dist/frontend/simple-peer/simple-peer.cjs"
     },
-    "./*": "./dist/*"
+    "./*": "./*"
   }
 }
