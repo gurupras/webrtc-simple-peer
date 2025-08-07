@@ -1,73 +1,29 @@
 import deepmerge from 'deepmerge'
 import { nanoid } from 'nanoid'
 import SimpleSignalClient, { Socket as SignalSocket, Request, Instance } from '@gurupras/simple-signal-client'
-import { Options as SimplePeerOptions } from 'simple-peer'
 import { AbstractWebRTC } from '@gurupras/abstract-webrtc'
 import AsyncLock from 'async-lock'
 import { VolumeMeter } from './volume-meter.js'
+import { CustomSimplePeerOptions, Metadata, Peer, RemoteStreamInfo, StreamInfo, WrappedSignalSocket } from './types.js'
 
-// Define interfaces for complex types
-
-interface CustomSimplePeerOptions extends SimplePeerOptions {
-  peerOpts?: {
-    config?: RTCConfiguration;
-    offerOptions?: RTCOfferOptions;
-    answerOptions?: RTCAnswerOptions;
-    trickle?: boolean;
-  };
-  requestTimeoutMS?: number;
-  volumesEventInterval?: number;
-  volumeMeter?: any; // Or a more specific type if available
+export const defaultOpts: CustomSimplePeerOptions = {
+  peerOpts: {
+    config: {
+      iceTransportPolicy: 'all'
+    },
+    offerOptions: {
+      offerToReceiveAudio: true,
+      offerToReceiveVideo: true
+    },
+    answerOptions: {
+      offerToReceiveAudio: true,
+      offerToReceiveVideo: true
+    },
+    trickle: true
+  },
+  requestTimeoutMS: 2000,
+  volumesEventInterval: 3000
 }
-
-// A minimal interface for a socket.io-like socket
-interface Socket extends SignalSocket {
-}
-
-// Interface for the wrapped socket for SimpleSignalClient
-interface WrappedSignalSocket extends Socket {
-  listeners: Map<string, Set<(...args: any[]) => void>>;
-  close(): void;
-}
-
-// Interface for the peer object from simple-signal-client, with our extensions
-interface Peer extends Instance {
-  peerID: string;
-  streamMap: Map<MediaStream, MediaStream>;
-  metadata: Metadata;
-  _remoteStreams: MediaStream[];
-  send(data: string): Promise<void>; // simple-peer uses it like this
-}
-
-interface Metadata {
-  userIdentifier: string;
-  type?: string;
-  videoPaused?: boolean;
-  audioPaused?: boolean;
-}
-
-interface StreamInfo {
-  peer?: Peer;
-  type: string;
-  stream: MediaStream;
-  videoPaused?: boolean;
-  audioPaused?: boolean;
-  consumerVideoPaused?: boolean;
-  consumerAudioPaused?: boolean;
-  volumeMeter?: VolumeMeter;
-  interval?: NodeJS.Timeout;
-  destroy?: () => Promise<void>;
-}
-
-interface RemoteStreamInfo {
-  peer: Peer;
-  type: string;
-  stream: MediaStream;
-  videoPaused: boolean;
-  audioPaused: boolean;
-  volume?: number;
-}
-
 class SimplePeer extends AbstractWebRTC {
   peers: { [peerID: string]: Peer }
   discoveryIDToPeer: { [discoveryID: string]: Peer }
@@ -78,25 +34,7 @@ class SimplePeer extends AbstractWebRTC {
   private _signalClient?: SimpleSignalClient
   volumesEventInterval?: NodeJS.Timeout
 
-  constructor (options: CustomSimplePeerOptions, socket: Socket, userIdentifier: string) {
-    const defaultOpts: CustomSimplePeerOptions = {
-      peerOpts: {
-        config: {
-          iceTransportPolicy: 'all'
-        },
-        offerOptions: {
-          offerToReceiveAudio: true,
-          offerToReceiveVideo: true
-        },
-        answerOptions: {
-          offerToReceiveAudio: true,
-          offerToReceiveVideo: true
-        },
-        trickle: true
-      },
-      requestTimeoutMS: 2000,
-      volumesEventInterval: 3000
-    }
+  constructor (options: CustomSimplePeerOptions, socket: SignalSocket, userIdentifier: string) {
     options = deepmerge(defaultOpts, options)
     super(options, socket, userIdentifier)
 
@@ -122,7 +60,7 @@ class SimplePeer extends AbstractWebRTC {
   /**
    * Update the socket connection
    */
-  async updateSocket (socket: Socket): Promise<void> {
+  async updateSocket (socket: SignalSocket): Promise<void> {
     this.socket = socket
     // Save all the streams that are currently being sent out
     const streams = this.streams
@@ -162,8 +100,8 @@ class SimplePeer extends AbstractWebRTC {
           await this.setupPeer(peer, metadata, remoteUserIdentifier)
         })
       }
+      this.emit('discover:complete')
     })
-    this._signalClient = signalClient
 
     signalClient.on('request', async (request: Request) => {
       const options = this.options as CustomSimplePeerOptions
@@ -183,6 +121,8 @@ class SimplePeer extends AbstractWebRTC {
       })
       await this.setupPeer(peer as Peer, metadata, remoteUserIdentifier)
     })
+
+    this._signalClient = signalClient
   }
 
   /**
@@ -203,7 +143,9 @@ class SimplePeer extends AbstractWebRTC {
    * Discover new peers
    */
   async discover (): Promise<void> {
+    const promise = this.once('discover:complete')
     this.signalClient.discover()
+    await promise
   }
 
   /**
@@ -769,7 +711,7 @@ class SimplePeer extends AbstractWebRTC {
   }
 }
 
-function wrapSocketForSignalClient (socket: Socket): WrappedSignalSocket {
+function wrapSocketForSignalClient (socket: SignalSocket): WrappedSignalSocket {
   const signalSocket: WrappedSignalSocket = {
     listeners: new Map(),
     close () {

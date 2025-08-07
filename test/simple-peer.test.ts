@@ -1,9 +1,9 @@
 import Emittery from 'emittery'
 import { nanoid } from 'nanoid'
 import { testForEvent, FakeAudioContext, FakeMediaStream, FakeAudioWorkletNode } from '@gurupras/test-helpers'
-import { SimplePeer, wrapSocketForSignalClient, BadDataError, RequestTimedOutError } from '../index'
+import { SimplePeer, wrapSocketForSignalClient, BadDataError, RequestTimedOutError, defaultOpts } from '../index'
 import { testImplementation } from '@gurupras/abstract-webrtc/dist/test-implementation.js'
-import { describe, test, beforeAll, beforeEach, expect, vi } from 'vitest'
+import { describe, test, beforeAll, beforeEach, expect, vi, VitestUtils, afterEach } from 'vitest'
 import { Socket } from '@gurupras/simple-signal-client'
 
 beforeAll(() => {
@@ -95,13 +95,22 @@ function create (opts: any = {}, socket: Emittery = new Emittery(), userIdentifi
 describe('SimplePeer', () => {
   testImplementation(() => create() as any)
 
+  let clock: VitestUtils
+  beforeEach(() => {
+    clock = vi.useFakeTimers()
+  })
+
+  afterEach(async () => {
+    vi.useRealTimers()
+  })
+
   test('Calls setupPeer for every discovered peer', async () => {
     const simplePeer = create()
     await simplePeer.setup()
     simplePeer.setupPeer = vi.fn()
     mockSimpleSignalClient(simplePeer)
     await simplePeer.signalClient.emit('discover', [nanoid(), nanoid()])
-    await new Promise(resolve => setTimeout(resolve, 0))
+    await clock.advanceTimersByTimeAsync(10)
     await simplePeer.lock.acquire('discoveryIDToPeer', async () => {
       expect(simplePeer.signalClient.connect).toHaveBeenCalledTimes(2)
       expect(simplePeer.setupPeer).toHaveBeenCalledTimes(2)
@@ -116,6 +125,23 @@ describe('SimplePeer', () => {
     expect(simplePeer.signalClient.discover).toHaveBeenCalledTimes(1)
   })
 
+  test('Calling discovery waits until it receives response from server, handles it and then triggers discover:complete event', async () => {
+    const otherPeerID = 'foobar'
+    const userIdentifier = 'user'
+    const simplePeer = create(undefined, undefined, userIdentifier)
+    await simplePeer.setup()
+    mockSimpleSignalClient(simplePeer)
+    simplePeer.signalClient.discover = vi.fn().mockImplementation(async () => {
+      await clock.advanceTimersByTimeAsync(300)
+      simplePeer.signalClient.emit('discover', [otherPeerID])
+    })
+    const promise = testForEvent(simplePeer, 'discover:complete', { timeout: 1000 })
+    await simplePeer.discover()
+    await expect(promise).toResolve()
+    expect(simplePeer.signalClient.connect).toHaveBeenCalledWith(otherPeerID, { userIdentifier }, defaultOpts.peerOpts)
+    // TODO: Check for setupPeer call
+  })
+
   test('Reconnects to an already connected peer', async () => {
     const simplePeer = create()
     await simplePeer.setup()
@@ -125,7 +151,7 @@ describe('SimplePeer', () => {
     // Pretend to have connected to peers[1]
     simplePeer.discoveryIDToPeer[peers[1]] = {}
     await simplePeer.signalClient.emit('discover', peers)
-    await new Promise(resolve => setTimeout(resolve, 0))
+    await clock.advanceTimersByTimeAsync(10)
     await expect(simplePeer.signalClient.connect).toHaveBeenCalledTimes(2)
     await expect(simplePeer.signalClient.connect).toHaveBeenCalledWith(peers[0], { userIdentifier: simplePeer.userIdentifier }, simplePeer.options.peerOpts)
     await expect(simplePeer.setupPeer).toHaveBeenCalledTimes(2)
@@ -289,6 +315,7 @@ describe('SimplePeer', () => {
           peer.send = vi.fn()
           peer.emit('stream', new FakeMediaStream())
           const promise = testForEvent(simplePeer, 'error')
+          await clock.advanceTimersByTimeAsync(1000)
           await expect(promise).resolves.toEqual(new RequestTimedOutError('get-stream-info', peer.peerID))
         })
         test('Emits \'stream\' event once stream information is received', async () => {
