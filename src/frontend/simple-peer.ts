@@ -24,6 +24,105 @@ export const defaultOpts: CustomSimplePeerOptions = {
   requestTimeoutMS: 2000,
   volumesEventInterval: 3000
 }
+/** For each source track, the clones of it that are being sent to peers */
+const clonesBySource = new WeakMap<MediaStreamTrack, Set<MediaStreamTrack>>()
+const siblingsByClone = new WeakMap<MediaStreamTrack, Set<MediaStreamTrack>>()
+
+/** Clone a track for one peer. The clone stops when its source does. */
+function cloneTrack (track: MediaStreamTrack): MediaStreamTrack {
+  let clones = clonesBySource.get(track)
+  if (!clones) {
+    // Hooked once per source track, however many peers it is sent to
+    const created = new Set<MediaStreamTrack>()
+    const stopClones = () => {
+      created.forEach(clone => clone.stop())
+      created.clear()
+    }
+    const stop = track.stop.bind(track)
+    track.stop = () => {
+      stop()
+      stopClones()
+    }
+    track.addEventListener('ended', stopClones)
+    clonesBySource.set(track, created)
+    clones = created
+  }
+  const clone = track.clone()
+  clone.enabled = track.enabled
+  clones.add(clone)
+  siblingsByClone.set(clone, clones)
+  return clone
+}
+
+function releaseClone (clone: MediaStreamTrack): void {
+  clone.stop()
+  siblingsByClone.get(clone)?.delete(clone)
+}
+
+/** Stop the clones that made up a stream no longer being sent */
+function releaseClonedStream (stream: MediaStream): void {
+  stream.getTracks().forEach(releaseClone)
+}
+
+type Kind = 'audio' | 'video'
+const KINDS: Kind[] = ['audio', 'video']
+
+/**
+ * Said in the signalling metadata by peers that understand `stream-tracks`, so
+ * that we may change what an existing sender sends. Others get a new stream
+ * every time.
+ */
+const TRACK_REUSE = 'track-reuse'
+
+/** What we send one peer for one type of stream, kept for as long as the peer */
+interface SenderSlot {
+  /** The stream the peer knows. Holds the clones being sent right now */
+  stream: MediaStream
+  source: MediaStream | null
+  senders: Partial<Record<Kind, {
+    /** What `replaceTrack` knows this sender by: the last track it was given */
+    key: MediaStreamTrack
+    source: MediaStreamTrack | null
+    clone: MediaStreamTrack | null
+  }>>
+  /** What the peer last asked for, which outlasts the tracks */
+  consumerPaused: Record<Kind, boolean>
+  /** Kinds the peer asked us to pause (`consumerPaused` also starts out set) */
+  held: Record<Kind, boolean>
+}
+const senderSlots = new WeakMap<Peer, Map<string, SenderSlot>>()
+
+/** A stream a peer sends us */
+interface IncomingStream {
+  tracks: Partial<Record<Kind, MediaStreamTrack>>
+  /** Set once the peer has changed what it sends on this stream */
+  state?: { type: string, tracks: Record<Kind, boolean>, videoPaused?: boolean, audioPaused?: boolean }
+}
+const incomingStreams = new WeakMap<Peer, Map<string, IncomingStream>>()
+
+function incomingStream (peer: Peer, streamID: string): IncomingStream {
+  let streams = incomingStreams.get(peer)
+  if (!streams) {
+    streams = new Map()
+    incomingStreams.set(peer, streams)
+  }
+  let incoming = streams.get(streamID)
+  if (!incoming) {
+    incoming = { tracks: {} }
+    streams.set(streamID, incoming)
+  }
+  return incoming
+}
+
+/**
+ * The tracks a peer is sending right now, as a new stream: the one the browser
+ * holds keeps every track it ever had. `undefined` if there are none.
+ */
+function currentView ({ tracks, state }: IncomingStream): MediaStream | undefined {
+  const live = KINDS.filter(kind => state?.tracks[kind]).map(kind => tracks[kind]).filter(Boolean) as MediaStreamTrack[]
+  return live.length ? new MediaStream(live) : undefined
+}
+
 class SimplePeer extends AbstractWebRTC {
   peers: { [peerID: string]: Peer }
   discoveryIDToPeer: { [discoveryID: string]: Peer }
@@ -32,6 +131,9 @@ class SimplePeer extends AbstractWebRTC {
   remoteStreamInfo: { [streamId: string]: RemoteStreamInfo }
   lock: AsyncLock
   private _signalClient?: SimpleSignalClient
+  /** Clients replaced by `updateSocket`. Their peers live on until `destroy` */
+  private retiredSignalClients: SimpleSignalClient[]
+  private destroyed: boolean
   volumesEventInterval?: NodeJS.Timeout
 
   constructor (options: CustomSimplePeerOptions, socket: SignalSocket, userIdentifier: string) {
@@ -44,6 +146,8 @@ class SimplePeer extends AbstractWebRTC {
     this.streamInfo = {}
     this.remoteStreamInfo = {}
     this.lock = new AsyncLock()
+    this.retiredSignalClients = []
+    this.destroyed = false
   }
 
   get signalClient () {
@@ -58,20 +162,13 @@ class SimplePeer extends AbstractWebRTC {
   }
 
   /**
-   * Update the socket connection
+   * Update the socket connection. Streams being sent and existing peers are kept
    */
   async updateSocket (socket: SignalSocket): Promise<void> {
+    if (socket === this.socket && this._signalClient) {
+      return
+    }
     this.socket = socket
-    // Save all the streams that are currently being sent out
-    const streams = this.streams
-    const streamInfo: { [streamId: string]: StreamInfo } = {}
-    streams.forEach(stream => {
-      streamInfo[stream.id] = this.streamInfo[stream.id]
-    })
-    // Restore streams currently being sent out so that new connections
-    // automatically get these streams
-    this.streams = streams
-    this.streamInfo = streamInfo
     await this.setup()
   }
 
@@ -90,15 +187,21 @@ class SimplePeer extends AbstractWebRTC {
     signalClient.on('discover', async (peerIDs: string[] = []) => {
       const options = this.options as CustomSimplePeerOptions
       const { peerOpts } = options
+      const connect = async (peerID: string) => {
+        try {
+          const { peer, metadata }: { peer: Instance, metadata: Metadata } = await signalClient.connect(peerID, {
+            userIdentifier,
+            features: [TRACK_REUSE]
+          }, {
+            ...peerOpts
+          })
+          await this.setupPeer(peer, metadata, metadata.userIdentifier)
+        } catch (e) {
+          this._connectionFailed(signalClient, peerID, e)
+        }
+      }
       for (const peerID of peerIDs) {
-        signalClient.connect(peerID, {
-          userIdentifier
-        }, {
-          ...peerOpts
-        }).then(async ({ peer, metadata }: { peer: Instance, metadata: Metadata }) => {
-          const { userIdentifier: remoteUserIdentifier } = metadata
-          await this.setupPeer(peer, metadata, remoteUserIdentifier)
-        })
+        connect(peerID)
       }
       this.emit('discover:complete')
     })
@@ -108,27 +211,49 @@ class SimplePeer extends AbstractWebRTC {
       const { peerOpts } = options
       const { metadata: { userIdentifier: remoteUserIdentifier } } = request
       const oldPeer = this.discoveryIDToPeer[remoteUserIdentifier]
-      if (this.discoveryIDToPeer[remoteUserIdentifier]) {
+      if (oldPeer) {
         try {
           oldPeer.destroy()
         } catch (e) {
         }
       }
-      const { peer, metadata } = await request.accept({
-        userIdentifier
-      }, {
-        ...peerOpts
-      })
-      await this.setupPeer(peer as Peer, metadata, remoteUserIdentifier)
+      try {
+        const { peer, metadata } = await request.accept({
+          userIdentifier,
+          features: [TRACK_REUSE]
+        }, {
+          ...peerOpts
+        })
+        await this.setupPeer(peer as Peer, metadata, remoteUserIdentifier)
+      } catch (e) {
+        this._connectionFailed(signalClient, remoteUserIdentifier, e)
+      }
     })
 
+    if (this._signalClient) {
+      this.retiredSignalClients.push(this._signalClient)
+    }
     this._signalClient = signalClient
+    this.destroyed = false
+  }
+
+  /**
+   * Report a peer that could not be connected to
+   * @private
+   */
+  _connectionFailed (signalClient: SimpleSignalClient, peerID: string, cause: any): void {
+    // Destroying a client rejects whatever it still had pending, as expected
+    if (signalClient !== this._signalClient) {
+      return
+    }
+    this.emit('error', new PeerConnectionError(peerID, cause))
   }
 
   /**
    * Set up the interval for emitting volume events
    */
   setupVolumesEvent (): void {
+    clearInterval(this.volumesEventInterval)
     this.volumesEventInterval = setInterval(() => {
       const volumes: { [userIdentifier: string]: { volume?: number } } = {}
       for (const entry of Object.values(this.remoteStreamInfo)) {
@@ -154,6 +279,12 @@ class SimplePeer extends AbstractWebRTC {
   async setupPeer (peerRaw: Instance, metadata: Metadata, discoveryID: string): Promise<void> {
     await this.lock.acquire('peers', async () => {
       const peer = peerRaw as Peer
+      // It can close, or we can be destroyed, while this waits for the lock.
+      // Its `close` has then already fired and would not clean up after us.
+      if (this.destroyed || (peer as { destroyed?: boolean }).destroyed) {
+        peer.destroy?.()
+        return
+      }
       peer.peerID = discoveryID // Expose a standard UID
       this.discoveryIDToPeer[discoveryID] = peer
       peer.streamMap = new Map()
@@ -182,6 +313,22 @@ class SimplePeer extends AbstractWebRTC {
               metadata,
               data: undefined
             })
+            break
+          }
+          case 'stream-tracks': {
+            const { streamID, type, tracks, videoPaused, audioPaused } = json
+            const incoming = incomingStream(peer, streamID)
+            incoming.state = { type, tracks, videoPaused, audioPaused }
+            // Nothing will report on a microphone that is off
+            if (!tracks.audio && this.remoteStreamInfo[streamID]) {
+              this.remoteStreamInfo[streamID].volume = undefined
+            }
+            // Without a track yet, `track` announces it when it arrives
+            const stream = currentView(incoming)
+            if (stream) {
+              this._rememberRemoteStream(peer, streamID, { type, stream, videoPaused, audioPaused })
+              this.emit('stream', { peer, stream, metadata: { ...metadata, type, videoPaused, audioPaused } })
+            }
             break
           }
           case 'get-stream-info': {
@@ -236,6 +383,7 @@ class SimplePeer extends AbstractWebRTC {
           case 'pauseConsumer': {
             await this.lock.acquire([peer.peerID], async () => {
               const { type, kind } = json
+              this._rememberConsumerRequest(peer, type, kind, true)
               const info = this._getStreamInfo({ type, peer }, this.streamInfo)[0]
               if (!info) {
                 console.warn('No stream found', { action: json.action, type, kind, peerID: peer.peerID })
@@ -261,6 +409,7 @@ class SimplePeer extends AbstractWebRTC {
           case 'resumeConsumer': {
             await this.lock.acquire([peer.peerID], async () => {
               const { type, kind } = json
+              this._rememberConsumerRequest(peer, type, kind, false)
               const info = this._getStreamInfo({ type, peer }, this.streamInfo)[0]
               if (!info) {
                 console.warn('No stream found', { action: json.action, type, kind, peerID: peer.peerID })
@@ -301,11 +450,14 @@ class SimplePeer extends AbstractWebRTC {
       }, this)
       // Track is special because it has a second argument
       peer.on('track', async (track: MediaStreamTrack, stream: MediaStream) => {
+        const incoming = incomingStream(peer, stream.id)
+        incoming.tracks[track.kind as Kind] = track
         try {
-          const info = await this._getRemoteStreamInfo(peer, stream)
-          const { type, videoPaused, audioPaused } = info
-          // await this.onRemoteTrack(track, stream, info); // onRemoteTrack is not defined in the provided code
-          this.emit('track', { peer, track, stream, metadata: { ...metadata, type, videoPaused, audioPaused } })
+          const announced = await this._describeIncoming(peer, stream, incoming)
+          if (announced) {
+            const { view, ...info } = announced
+            this.emit('track', { peer, track, stream: view, metadata: { ...metadata, ...info } })
+          }
         } catch (e) {
           this.emit('error', e)
         }
@@ -313,73 +465,137 @@ class SimplePeer extends AbstractWebRTC {
 
       peer.on('stream', async (stream: MediaStream) => {
         try {
-          const info = await this._getRemoteStreamInfo(peer, stream)
-          const { type, videoPaused, audioPaused } = info
-          this.emit('stream', { peer, stream, metadata: { ...metadata, type, videoPaused, audioPaused } })
+          const announced = await this._describeIncoming(peer, stream, incomingStream(peer, stream.id))
+          if (announced) {
+            const { view, ...info } = announced
+            this.emit('stream', { peer, stream: view, metadata: { ...metadata, ...info } })
+          }
         } catch (e) {
           this.emit('error', e)
         }
       })
 
       const closePeer = () => {
-        delete this.peers[peer.peerID]
-        delete this.discoveryIDToPeer[discoveryID]
+        // A replacement for this user may already be registered under the same ID
+        if (this.peers[peer.peerID] === peer) {
+          delete this.peers[peer.peerID]
+        }
+        if (this.discoveryIDToPeer[discoveryID] === peer) {
+          delete this.discoveryIDToPeer[discoveryID]
+        }
         // Delete all streamInfos that we have for this peer
-        const infos = this._getStreamInfo({ peer })
-        infos.forEach(info => {
-          const { stream: { id: streamID } } = info
-          delete this.streamInfo[streamID]
-        })
+        for (const { stream } of this._getStreamInfo({ peer })) {
+          delete this.streamInfo[stream.id]
+        }
+        for (const { stream } of this._getStreamInfo({ peer }, this.remoteStreamInfo)) {
+          delete this.remoteStreamInfo[stream.id]
+        }
+        peer.streamMap.forEach(releaseClonedStream)
+        peer.streamMap.clear()
       }
       peer.on('destroy', closePeer)
       peer.on('close', closePeer)
 
       this.peers[peer.peerID] = peer
 
-      await Promise.all(this.streams.map(stream => this._sendStreamToPeer(peer, stream, null, this.streamInfo[stream.id].type)))
+      for (const stream of this.streams) {
+        // Gone if we were destroyed part way through
+        const info = this.streamInfo[stream.id]
+        if (info) {
+          await this._trySendStreamToPeer(peer, stream, null, info.type)
+        }
+      }
     })
+  }
+
+  /**
+   * What to announce for a stream the browser reports. `undefined` if the peer
+   * has meanwhile stopped sending on it
+   * @private
+   */
+  async _describeIncoming (peer: Peer, stream: MediaStream, incoming: IncomingStream) {
+    const info = await this._getRemoteStreamInfo(peer, stream)
+    // Said after the answer to our question was given, so it is the newer
+    const { state } = incoming
+    const { type, videoPaused, audioPaused } = state ?? info
+    if (!state) {
+      return { view: stream, type, videoPaused, audioPaused }
+    }
+    const view = currentView(incoming)
+    if (!view) {
+      return undefined
+    }
+    this._rememberRemoteStream(peer, stream.id, { type, stream: view, videoPaused: !!videoPaused, audioPaused: !!audioPaused })
+    return { view, type, videoPaused, audioPaused }
+  }
+
+  /**
+   * Record a stream a peer sends us: one per peer and type
+   * @private
+   */
+  _rememberRemoteStream (peer: Peer, streamID: string, info: Omit<RemoteStreamInfo, 'peer'>): void {
+    for (const [id, entry] of Object.entries(this.remoteStreamInfo)) {
+      if (id !== streamID && entry.peer === peer && entry.type === info.type) {
+        delete this.remoteStreamInfo[id]
+      }
+    }
+    this.remoteStreamInfo[streamID] = { ...this.remoteStreamInfo[streamID], peer, ...info }
+  }
+
+  /**
+   * @private
+   */
+  _rememberConsumerRequest (peer: Peer, type: string, kind: Kind, paused: boolean): void {
+    const slot = senderSlots.get(peer)?.get(type)
+    if (slot) {
+      slot.consumerPaused[kind] = paused
+      slot.held[kind] = paused
+    }
   }
 
   /**
    * Get remote stream info
    */
   async _getRemoteStreamInfo (peer: Peer, stream: MediaStream): Promise<{ type: string, videoPaused: boolean, audioPaused: boolean }> {
-    const info = await this.lock.acquire('stream-event', async () => {
+    // Per peer, so that one slow peer does not hold up everyone else's streams
+    const info = await this.lock.acquire(`stream-event:${peer.peerID}`, async () => {
       const options = this.options as CustomSimplePeerOptions
       const { requestTimeoutMS } = options
       const nonce = nanoid()
-      const promise = new Promise<{ type: string, videoPaused: boolean, audioPaused: boolean }>((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new RequestTimedOutError('get-stream-info', peer.peerID)), requestTimeoutMS)
-        const self = this
-        const onData = (data: string | Buffer) => {
-          try {
-            const json = JSON.parse(data.toString())
-            if (json.action === 'stream-info' && json.nonce === nonce) {
-              clearTimeout(timeout)
-              peer.off('data', onData)
-              resolve(json)
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      let onData: ((data: string | Buffer) => void) | undefined
+      let json: { type: string, videoPaused: boolean, audioPaused: boolean }
+      try {
+        json = await new Promise((resolve, reject) => {
+          timeout = setTimeout(() => reject(new RequestTimedOutError('get-stream-info', peer.peerID)), requestTimeoutMS)
+          onData = (data: string | Buffer) => {
+            try {
+              const response = JSON.parse(data.toString())
+              if (response.action === 'stream-info' && response.nonce === nonce) {
+                resolve(response)
+              }
+            } catch (e) {
+              this.emit('error', new BadDataError('', peer.peerID, data.toString()))
             }
-          } catch (e) {
-            self.emit('error', new BadDataError('', peer.peerID, data.toString()))
           }
-        }
-        peer.on('data', onData)
-      })
-      peer.send(JSON.stringify({
-        action: 'get-stream-info',
-        nonce,
-        streamID: stream.id
-      }))
-      const json = await promise
-      const { type, videoPaused, audioPaused } = json
-      const existingInfo = this._getStreamInfo({ peer, type }, this.remoteStreamInfo)
-      if (existingInfo) {
-        existingInfo.forEach(entry => {
-          const { stream: { id: streamID } } = entry
-          if (streamID !== stream.id) {
-            delete this.remoteStreamInfo[streamID]
-          }
+          peer.on('data', onData)
+          peer.send(JSON.stringify({
+            action: 'get-stream-info',
+            nonce,
+            streamID: stream.id
+          }))
         })
+      } finally {
+        clearTimeout(timeout)
+        if (onData) {
+          peer.off('data', onData)
+        }
+      }
+      const { type, videoPaused, audioPaused } = json
+      for (const { stream: { id: streamID } } of this._getStreamInfo({ peer, type }, this.remoteStreamInfo)) {
+        if (streamID !== stream.id) {
+          delete this.remoteStreamInfo[streamID]
+        }
       }
       this.remoteStreamInfo[stream.id] = { peer, type, stream, videoPaused, audioPaused }
       return json
@@ -391,60 +607,103 @@ class SimplePeer extends AbstractWebRTC {
    * Send a stream to all peers
    */
   async sendStream (newStream: MediaStream | null, oldStream: MediaStream | null, type: string): Promise<void> {
-    if (this._signalClient) {
-      await this.lock.acquire(['peers', 'sendStream'], async () => {
+    let metered: StreamInfo | undefined
+    // The bookkeeping shares the lock with `setupPeer`, so that a peer joining
+    // now gets exactly the streams that are current
+    await this.lock.acquire(['peers', 'sendStream'], async () => {
+      if (this._signalClient) {
         for (const peer of Object.values(this.peers)) {
-          await this._sendStreamToPeer(peer, newStream, oldStream, type)
+          await this._trySendStreamToPeer(peer, newStream, oldStream, type)
         }
-      })
-    }
-    if (newStream) {
-      this.streams.push(newStream)
-      const audioTrack = newStream.getAudioTracks()[0]
-      const newStreamData: StreamInfo = {
-        type,
-        stream: newStream
       }
-      if (audioTrack) {
-        const volumeMeter = new VolumeMeter(newStream, this.options!.volumeMeter)
-        const volumeInterval = setInterval(async () => {
-          const volume = await volumeMeter.getVolume()
-          for (const peer of Object.values(this.peers)) {
-            const clonedStream = peer.streamMap.get(newStream)
-            if (!clonedStream) {
-              continue
+      // Anything recorded after `destroy` would never be released
+      if (this.destroyed) {
+        return
+      }
+      if (oldStream) {
+        const oldStreamIndex = this.streams.indexOf(oldStream)
+        if (oldStreamIndex >= 0) {
+          this.streams.splice(oldStreamIndex, 1)
+        }
+        this.streamInfo[oldStream.id]?.destroy?.().catch(e => this.emit('error', e))
+        delete this.streamInfo[oldStream.id]
+      }
+      if (newStream) {
+        const info: StreamInfo = { type, stream: newStream }
+        this.streams.push(newStream)
+        this.streamInfo[newStream.id] = info
+        if (newStream.getAudioTracks()[0]) {
+          metered = info
+        }
+      }
+    })
+    // Outside the lock: loading the worklet must not hold up joining peers
+    if (metered && this.streamInfo[metered.stream.id] === metered) {
+      await this._startVolumeMeter(metered)
+    }
+  }
+
+  /**
+   * Tell peers how loud one of our streams is
+   * @private
+   */
+  async _startVolumeMeter (info: StreamInfo): Promise<void> {
+    const { stream } = info
+    const volumeMeter = new VolumeMeter(stream, this.options!.volumeMeter)
+    // eslint-disable-next-line prefer-const -- `destroy` may read it before it is set
+    let interval: ReturnType<typeof setInterval> | undefined
+    let stopped = false
+    info.volumeMeter = volumeMeter
+    // In place before `start` resolves, so that removing the stream meanwhile works
+    info.destroy = async () => {
+      stopped = true
+      clearInterval(interval)
+      await volumeMeter.stop()
+    }
+    try {
+      await volumeMeter.start()
+    } catch (e) {
+      // Starting a meter that has been stopped is bound to fail
+      if (stopped) {
+        return
+      }
+      throw e
+    }
+    if (stopped) {
+      return
+    }
+    interval = setInterval(async () => {
+      const volume = await volumeMeter.getVolume()
+      for (const peer of Object.values(this.peers)) {
+        const clonedStream = peer.streamMap.get(stream)
+        if (!clonedStream) {
+          continue
+        }
+        try {
+          peer.send(JSON.stringify({
+            action: 'volume',
+            data: {
+              streamID: clonedStream.id,
+              volume
             }
-            peer.send(JSON.stringify({
-              action: 'volume',
-              data: {
-                streamID: clonedStream.id,
-                volume
-              }
-            }))
-          }
-        }, 1000)
-        await volumeMeter.start()
-        Object.assign(newStreamData, {
-          volumeMeter,
-          interval: volumeInterval,
-          destroy: async () => {
-            clearInterval(volumeInterval as any as number)
-            await volumeMeter.stop()
-          }
-        })
+          }))
+        } catch (e) {
+          // The data channel is not open (yet, or any more)
+        }
       }
-      this.streamInfo[newStream.id] = newStreamData
-    }
-    if (oldStream) {
-      const oldStreamIndex = this.streams.indexOf(oldStream)
-      if (oldStreamIndex >= 0) {
-        this.streams.splice(oldStreamIndex, 1)
-      }
-      const info = this.streamInfo[oldStream.id]
-      if (info && info.destroy) {
-        info.destroy()
-      }
-      delete this.streamInfo[oldStream.id]
+    }, 1000)
+    info.interval = interval as any
+  }
+
+  /**
+   * `_sendStreamToPeer`, without letting one peer's failure affect the others
+   * @private
+   */
+  async _trySendStreamToPeer (peer: Peer, newStream: MediaStream | null, oldStream: MediaStream | null, type: string): Promise<void> {
+    try {
+      await this._sendStreamToPeer(peer, newStream, oldStream, type)
+    } catch (e) {
+      this.emit('error', e)
     }
   }
 
@@ -453,27 +712,24 @@ class SimplePeer extends AbstractWebRTC {
    * @private
    */
   async _sendStreamToPeer (peer: Peer, newStream: MediaStream | null, oldStream: MediaStream | null, type: string): Promise<void> {
+    if ((peer.metadata as { features?: string[] } | undefined)?.features?.includes(TRACK_REUSE)) {
+      this._sendOnSlot(peer, newStream, oldStream, type)
+      return
+    }
     if (oldStream) {
       const clonedStream = peer.streamMap.get(oldStream)
       if (clonedStream) {
         delete this.streamInfo[clonedStream.id]
-        peer.removeStream(clonedStream)
         peer.streamMap.delete(oldStream)
+        try {
+          peer.removeStream(clonedStream)
+        } finally {
+          releaseClonedStream(clonedStream)
+        }
       }
     }
     if (newStream) {
-      const tracks = newStream.getTracks()
-      const clonedTracks = [...tracks].map(t => {
-        const clone = t.clone()
-        clone.enabled = t.enabled
-        const stop = t.stop.bind(t)
-        t.stop = () => {
-          stop()
-          clone.stop()
-        }
-        t.addEventListener('ended', () => { clone.stop() })
-        return clone
-      })
+      const clonedTracks = [...newStream.getTracks()].map(cloneTrack)
       const clonedStream = new MediaStream(clonedTracks)
       const videoTrack = clonedStream.getVideoTracks()[0]
       const audioTrack = clonedStream.getAudioTracks()[0]
@@ -495,6 +751,114 @@ class SimplePeer extends AbstractWebRTC {
         action: 'no-stream',
         type
       }))
+    }
+  }
+
+  /**
+   * Send a stream to a peer on the senders it already has for this type, so
+   * that restarting a device neither adds to the connection nor renegotiates it
+   * @private
+   */
+  _sendOnSlot (peer: Peer, newStream: MediaStream | null, oldStream: MediaStream | null, type: string): void {
+    const connection = peer as Peer & {
+      addTrack: (track: MediaStreamTrack, stream: MediaStream) => void
+      replaceTrack: (oldTrack: MediaStreamTrack, newTrack: MediaStreamTrack | null, stream: MediaStream) => void
+    }
+    let slots = senderSlots.get(peer)
+    if (!slots) {
+      slots = new Map()
+      senderSlots.set(peer, slots)
+    }
+    let slot = slots.get(type)
+    // Removing a stream that has already been replaced changes nothing
+    if (!newStream && slot?.source && slot.source !== oldStream) {
+      return
+    }
+
+    const tracks = newStream?.getTracks() ?? []
+    const isNew = !slot
+    if (!slot) {
+      if (tracks.length === 0) {
+        peer.send(JSON.stringify({ action: 'no-stream', type }))
+        return
+      }
+      slot = {
+        stream: new MediaStream([]),
+        source: null,
+        senders: {},
+        consumerPaused: { audio: true, video: true },
+        held: { audio: false, video: false }
+      }
+    }
+
+    const { stream } = slot
+    for (const kind of KINDS) {
+      const source = tracks.find(track => track.kind === kind) ?? null
+      const sender = slot.senders[kind]
+      if (source === (sender?.source ?? null)) {
+        continue
+      }
+      let clone: MediaStreamTrack | null = null
+      if (source) {
+        clone = cloneTrack(source)
+        clone.enabled = source.enabled && !slot.held[kind]
+      }
+      const previous = sender?.clone
+      if (sender) {
+        connection.replaceTrack(sender.key, clone, stream)
+        sender.source = source
+        sender.clone = clone
+        sender.key = clone ?? sender.key
+      } else if (clone) {
+        slot.senders[kind] = { key: clone, source, clone }
+        // The first tracks are added together, as a stream, below
+        if (!isNew) {
+          connection.addTrack(clone, stream)
+        }
+      }
+      if (previous) {
+        stream.removeTrack(previous)
+        releaseClone(previous)
+      }
+      if (clone) {
+        stream.addTrack(clone)
+      }
+    }
+
+    const sending = { audio: !!slot.senders.audio?.clone, video: !!slot.senders.video?.clone }
+    const active = sending.audio || sending.video
+    const videoPaused = sending.video && !slot.senders.video!.source!.enabled
+    const audioPaused = sending.audio && !slot.senders.audio!.source!.enabled
+
+    for (const [source, sent] of peer.streamMap) {
+      if (sent === stream) {
+        peer.streamMap.delete(source)
+      }
+    }
+    slot.source = active ? newStream : null
+    if (active) {
+      peer.streamMap.set(newStream!, stream)
+      this.streamInfo[stream.id] = {
+        peer,
+        type,
+        stream,
+        videoPaused,
+        audioPaused,
+        consumerVideoPaused: slot.consumerPaused.video,
+        consumerAudioPaused: slot.consumerPaused.audio
+      }
+    } else {
+      delete this.streamInfo[stream.id]
+    }
+
+    if (isNew) {
+      slots.set(type, slot)
+      peer.addStream(stream)
+      return
+    }
+    peer.send(JSON.stringify({ action: 'stream-tracks', streamID: stream.id, type, tracks: sending, videoPaused, audioPaused }))
+    if (!active) {
+      peer.send(JSON.stringify({ action: 'no-stream', type }))
     }
   }
 
@@ -688,26 +1052,24 @@ class SimplePeer extends AbstractWebRTC {
    * Destroy the SimplePeer instance and clean up resources
    */
   async destroy (): Promise<void> {
-    if (this.volumesEventInterval) {
-      clearInterval(this.volumesEventInterval)
-    }
-    this.streams.forEach(stream => {
-      delete this.streamInfo[stream.id]
-    }, this)
+    this.destroyed = true
+    clearInterval(this.volumesEventInterval)
+    // Our own streams hold the volume meters: collect them before forgetting them
+    const promises = Object.values(this.streamInfo).map(entry => entry.destroy?.())
     this.streams = []
-    const promises: Array<Promise<void>> = []
-    for (const entry of Object.values(this.streamInfo)) {
-      if (entry.destroy) {
-        promises.push(entry.destroy())
-      }
-    }
-    await Promise.all(promises)
-
     this.streamInfo = {}
-    if (this._signalClient) {
-      this._signalClient.destroy()
-      this._signalClient = undefined
+    this.remoteStreamInfo = {}
+    for (const peer of Object.values(this.peers)) {
+      peer.streamMap?.forEach(releaseClonedStream)
+      peer.streamMap?.clear()
     }
+
+    const signalClients = [...this.retiredSignalClients, this._signalClient]
+    this.retiredSignalClients = []
+    // Unset first, so that what destroying rejects is not reported as a failure
+    this._signalClient = undefined
+    signalClients.forEach(signalClient => signalClient?.destroy())
+    await Promise.allSettled(promises)
   }
 }
 
@@ -759,6 +1121,17 @@ class BadDataError extends Error {
   }
 }
 
+class PeerConnectionError extends Error {
+  /** e.g. ERR_CONNECTION_TIMEOUT, ERR_PREMATURE_CLOSE, or the code the other side rejected with */
+  code?: string
+
+  constructor (public peerID: string, cause?: any) {
+    super(cause?.metadata?.message || cause?.message || `Could not connect to peer-${peerID}`)
+    this.name = 'PeerConnectionError'
+    this.code = cause?.metadata?.code
+  }
+}
+
 class RequestTimedOutError extends Error {
   constructor (action: string, peerID: string) {
     super(`Request timed out when attempting to contact peer-${peerID}: action=${action}`)
@@ -769,5 +1142,6 @@ export {
   SimplePeer,
   wrapSocketForSignalClient,
   BadDataError,
-  RequestTimedOutError
+  RequestTimedOutError,
+  PeerConnectionError
 }

@@ -2,6 +2,7 @@ import Emittery from 'emittery'
 import { nanoid } from 'nanoid'
 import { testForEvent, FakeAudioContext, FakeMediaStream, FakeAudioWorkletNode } from '@gurupras/test-helpers'
 import { SimplePeer, wrapSocketForSignalClient, BadDataError, RequestTimedOutError, defaultOpts } from '../index'
+import { VolumeMeter } from '../src/frontend/volume-meter'
 import { testImplementation } from '@gurupras/abstract-webrtc/dist/test-implementation.js'
 import { describe, test, beforeAll, beforeEach, expect, vi, VitestUtils, afterEach } from 'vitest'
 import { Socket } from '@gurupras/simple-signal-client'
@@ -138,7 +139,7 @@ describe('SimplePeer', () => {
     const promise = testForEvent(simplePeer, 'discover:complete', { timeout: 1000 })
     await simplePeer.discover()
     await expect(promise).toResolve()
-    expect(simplePeer.signalClient.connect).toHaveBeenCalledWith(otherPeerID, { userIdentifier }, defaultOpts.peerOpts)
+    expect(simplePeer.signalClient.connect).toHaveBeenCalledWith(otherPeerID, { userIdentifier, features: ['track-reuse'] }, defaultOpts.peerOpts)
     // TODO: Check for setupPeer call
   })
 
@@ -153,7 +154,7 @@ describe('SimplePeer', () => {
     await simplePeer.signalClient.emit('discover', peers)
     await clock.advanceTimersByTimeAsync(10)
     await expect(simplePeer.signalClient.connect).toHaveBeenCalledTimes(2)
-    await expect(simplePeer.signalClient.connect).toHaveBeenCalledWith(peers[0], { userIdentifier: simplePeer.userIdentifier }, simplePeer.options.peerOpts)
+    await expect(simplePeer.signalClient.connect).toHaveBeenCalledWith(peers[0], { userIdentifier: simplePeer.userIdentifier, features: ['track-reuse'] }, simplePeer.options.peerOpts)
     await expect(simplePeer.setupPeer).toHaveBeenCalledTimes(2)
   })
 
@@ -1043,5 +1044,335 @@ describe('wrapSocketForSignalClient', () => {
       wrapped.close()
       expect(socket.close).not.toHaveBeenCalled()
     })
+  })
+})
+
+describe('Teardown and failure handling', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function fakePeer () {
+    const peer = new FakePeer() as any
+    peer.send = vi.fn()
+    peer.destroy = vi.fn()
+    return peer
+  }
+
+  async function setUp () {
+    const simplePeer = create({ requestTimeoutMS: 50 })
+    await simplePeer.setup()
+    return simplePeer
+  }
+
+  test.each([
+    ['discovered', async (simplePeer: SimplePeer, failure: any) => {
+      simplePeer.signalClient.connect = vi.fn().mockRejectedValue(failure)
+      simplePeer.signalClient.emit('discover', ['remote'])
+    }],
+    ['requesting', async (simplePeer: SimplePeer, failure: any) => {
+      simplePeer.signalClient.emit('request', { metadata: { userIdentifier: 'remote' }, accept: vi.fn().mockRejectedValue(failure) } as any)
+    }]
+  ])('Reports a %s peer that could not be connected to', async (_name, trigger) => {
+    const simplePeer = await setUp()
+    const error = simplePeer.once('error')
+    await trigger(simplePeer, { metadata: { code: 'ERR_CONNECTION_TIMEOUT' } })
+    await expect(error).resolves.toMatchObject({ code: 'ERR_CONNECTION_TIMEOUT', peerID: 'remote' })
+  })
+
+  test('Says nothing about connections that destroy() itself cut short', async () => {
+    const simplePeer = await setUp()
+    let reject!: (reason: any) => void
+    simplePeer.signalClient.connect = vi.fn().mockReturnValue(new Promise((_resolve, r) => { reject = r }))
+    simplePeer.signalClient.emit('discover', ['remote'])
+    const onError = vi.fn()
+    simplePeer.on('error', onError)
+    await simplePeer.destroy()
+    reject({ metadata: { code: 'ERR_PREMATURE_CLOSE' } })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  test('destroy() stops the volume meter of a stream still being sent', async () => {
+    const stop = vi.spyOn(VolumeMeter.prototype, 'stop')
+    const clear = vi.spyOn(global, 'clearInterval')
+    const simplePeer = await setUp()
+    await simplePeer.sendWebcam(new FakeMediaStream(null, { numAudioTracks: 1 }) as any, null)
+    const { interval } = Object.values(simplePeer.streamInfo)[0]
+    await simplePeer.destroy()
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(clear).toHaveBeenCalledWith(interval)
+  })
+
+  test('A peer joining while the volume meter is starting gets the stream', async () => {
+    let started!: () => void
+    vi.spyOn(VolumeMeter.prototype, 'start').mockReturnValue(new Promise<void>(resolve => { started = resolve }))
+    const simplePeer = await setUp()
+    const sending = simplePeer.sendWebcam(new FakeMediaStream(null, { numAudioTracks: 1 }) as any, null)
+    const peer = fakePeer()
+    await simplePeer.setupPeer(peer, generateFakeMetadata(), peer.peerID)
+    expect(peer.addStream).toHaveBeenCalledTimes(1)
+    started()
+    await sending
+    await simplePeer.destroy()
+  })
+
+  test('Does not meter a stream removed while its meter was starting', async () => {
+    let started!: () => void
+    vi.spyOn(VolumeMeter.prototype, 'start').mockReturnValue(new Promise<void>(resolve => { started = resolve }))
+    const simplePeer = await setUp()
+    const stream = new FakeMediaStream(null, { numAudioTracks: 1 }) as any
+    const sending = simplePeer.sendWebcam(stream, null)
+    await vi.waitFor(() => expect(started).toBeDefined())
+    const interval = vi.spyOn(global, 'setInterval')
+    await simplePeer.sendWebcam(null, stream)
+    started()
+    await sending
+    expect(interval).not.toHaveBeenCalled()
+  })
+
+  test('One peer failing does not stop the others getting the stream', async () => {
+    const simplePeer = await setUp()
+    const [broken, healthy] = [fakePeer(), fakePeer()]
+    broken.addStream = vi.fn().mockImplementation(() => { throw new Error('destroyed') })
+    simplePeer.peers = { [broken.peerID]: broken, [healthy.peerID]: healthy }
+    const stream = new FakeMediaStream(null, { numVideoTracks: 1 }) as any
+    await simplePeer.sendWebcam(stream, null)
+    expect(healthy.addStream).toHaveBeenCalledTimes(1)
+    expect(simplePeer.streams).toEqual([stream])
+  })
+
+  test('Hooks a source track once, and stops the clones it no longer sends', async () => {
+    const simplePeer = await setUp()
+    const stream = new FakeMediaStream(null, { numVideoTracks: 1 }) as any
+    const [track] = stream.getTracks()
+    const listen = vi.spyOn(track, 'addEventListener')
+    const peers = [fakePeer(), fakePeer()]
+    simplePeer.peers = Object.fromEntries(peers.map(p => [p.peerID, p]))
+    await simplePeer.sendWebcam(stream, null)
+    expect(listen).toHaveBeenCalledTimes(1)
+    const clones = peers.map(p => p.streamMap.get(stream).getTracks()[0])
+    await simplePeer.sendWebcam(null, stream)
+    clones.forEach(clone => expect(clone.stop).toHaveBeenCalled())
+  })
+
+  test('Forgets a closed peer without forgetting its replacement', async () => {
+    const simplePeer = await setUp()
+    const [first, second] = [fakePeer(), fakePeer()]
+    await simplePeer.setupPeer(first, generateFakeMetadata('remote'), 'remote')
+    await simplePeer.setupPeer(second, generateFakeMetadata('remote'), 'remote')
+    simplePeer.remoteStreamInfo.old = { peer: first, type: 'webcam', stream: { id: 'old' } } as any
+    simplePeer.remoteStreamInfo.new = { peer: second, type: 'webcam', stream: { id: 'new' } } as any
+    await first.emit('close')
+    expect(simplePeer.peers.remote).toBe(second)
+    expect(simplePeer.discoveryIDToPeer.remote).toBe(second)
+    expect(Object.keys(simplePeer.remoteStreamInfo)).toEqual(['new'])
+  })
+
+  test('updateSocket keeps what existing peers need, and destroy() releases both clients', async () => {
+    const simplePeer = await setUp()
+    const peer = fakePeer()
+    simplePeer.peers = { [peer.peerID]: peer }
+    await simplePeer.sendWebcam(new FakeMediaStream(null, { numVideoTracks: 1 }) as any, null)
+    const infos = Object.keys(simplePeer.streamInfo)
+    const old = simplePeer.signalClient
+    const destroyOld = vi.spyOn(old, 'destroy')
+    await simplePeer.updateSocket(new Emittery() as any)
+    expect(Object.keys(simplePeer.streamInfo)).toEqual(infos)
+    await simplePeer.destroy()
+    expect(destroyOld).toHaveBeenCalledTimes(1)
+  })
+
+  test('destroy() part way through a send leaves nothing behind', async () => {
+    const simplePeer = await setUp()
+    const peer = fakePeer()
+    simplePeer.peers = { [peer.peerID]: peer }
+    const stream = new FakeMediaStream(null, { numVideoTracks: 1, numAudioTracks: 1 }) as any
+    const interval = vi.spyOn(global, 'setInterval')
+    peer.addStream = vi.fn().mockImplementation(() => { simplePeer.destroy() })
+    await simplePeer.sendWebcam(stream, null)
+    expect(simplePeer.streams).toEqual([])
+    expect(simplePeer.streamInfo).toEqual({})
+    expect(interval).not.toHaveBeenCalled()
+  })
+
+  test('Leaves no listener behind when a stream info request fails', async () => {
+    const simplePeer = await setUp()
+    const peer = fakePeer()
+    const off = vi.spyOn(peer, 'off')
+    peer.send = vi.fn().mockImplementation(() => { throw new Error('channel closed') })
+    await expect(simplePeer._getRemoteStreamInfo(peer, new FakeMediaStream() as any)).rejects.toThrow('channel closed')
+    expect(off).toHaveBeenCalledWith('data', expect.any(Function))
+  })
+})
+
+describe('Reusing senders', () => {
+  class Track {
+    id = nanoid()
+    enabled = true
+    constructor (public kind: 'audio' | 'video') {}
+    stop = vi.fn()
+    addEventListener = vi.fn()
+    clone () {
+      const clone = new Track(this.kind)
+      clone.enabled = this.enabled
+      return clone
+    }
+  }
+
+  function media (...kinds: Array<'audio' | 'video' | Track>) {
+    return new FakeMediaStream(kinds.map(x => typeof x === 'string' ? new Track(x) : x)) as any
+  }
+
+  const reuse = { features: ['track-reuse'] }
+
+  async function setUp (metadata: any = reuse) {
+    const simplePeer = create({ requestTimeoutMS: 50 })
+    await simplePeer.setup()
+    const peer = new FakePeer() as any
+    const sent: any[] = []
+    peer.send = vi.fn((data: string) => sent.push(JSON.parse(data)))
+    peer.addTrack = vi.fn()
+    peer.replaceTrack = vi.fn()
+    peer.destroy = vi.fn()
+    await simplePeer.setupPeer(peer, { userIdentifier: 'remote', ...metadata } as any, 'remote')
+    return { simplePeer, peer, sent }
+  }
+
+  const actions = (sent: any[]) => sent.map(x => x.action)
+
+  test('Restarting the camera replaces the track on the sender the peer already has', async () => {
+    const { simplePeer, peer, sent } = await setUp()
+    const microphone = new Track('audio')
+    const first = media(microphone, 'video')
+    await simplePeer.sendWebcam(first, null)
+    const slot = peer.addStream.mock.calls[0][0]
+    const [audio, video] = [slot.getAudioTracks()[0], slot.getVideoTracks()[0]]
+
+    const second = media(microphone, 'video')
+    await simplePeer.sendWebcam(second, first)
+
+    expect(peer.addStream).toHaveBeenCalledTimes(1)
+    expect(peer.removeStream).not.toHaveBeenCalled()
+    expect(peer.addTrack).not.toHaveBeenCalled()
+    expect(peer.replaceTrack.mock.calls).toEqual([[video, slot.getVideoTracks()[0], slot]])
+    expect(video.stop).toHaveBeenCalled()
+    expect(slot.getAudioTracks()).toEqual([audio])
+    expect(peer.streamMap.get(second)).toBe(slot)
+    expect(peer.streamMap.size).toBe(1)
+    expect(sent.at(-1)).toMatchObject({ action: 'stream-tracks', streamID: slot.id, type: 'webcam', tracks: { audio: true, video: true } })
+  })
+
+  test('Keeps the sender through everything being turned off and on again', async () => {
+    const { simplePeer, peer, sent } = await setUp()
+    const first = media('video')
+    await simplePeer.sendWebcam(first, null)
+    const slot = peer.addStream.mock.calls[0][0]
+    const original = slot.getVideoTracks()[0]
+
+    await simplePeer.sendWebcam(null, first)
+    expect(peer.replaceTrack).toHaveBeenLastCalledWith(original, null, slot)
+    expect(actions(sent).slice(-2)).toEqual(['stream-tracks', 'no-stream'])
+    expect(simplePeer.streamInfo[slot.id]).toBeUndefined()
+
+    await simplePeer.sendWebcam(media('video'), null)
+    expect(peer.replaceTrack).toHaveBeenLastCalledWith(original, slot.getVideoTracks()[0], slot)
+    expect(peer.addStream).toHaveBeenCalledTimes(1)
+    expect(peer.addTrack).not.toHaveBeenCalled()
+  })
+
+  test('Adds a sender only for a kind it has never sent', async () => {
+    const { simplePeer, peer } = await setUp()
+    const first = media('audio')
+    await simplePeer.sendWebcam(first, null)
+    await simplePeer.sendWebcam(media(first.getAudioTracks()[0], 'video'), first)
+    const slot = peer.addStream.mock.calls[0][0]
+    expect(peer.addTrack.mock.calls).toEqual([[slot.getVideoTracks()[0], slot]])
+    expect(peer.replaceTrack).not.toHaveBeenCalled()
+  })
+
+  test('Removing a stream that was already replaced changes nothing', async () => {
+    const { simplePeer, peer, sent } = await setUp()
+    const first = media('video')
+    const second = media('video')
+    await simplePeer.sendWebcam(first, null)
+    await simplePeer.sendWebcam(second, first)
+    const messages = sent.length
+    await simplePeer.sendWebcam(null, first)
+    expect(sent.length).toBe(messages)
+    expect(peer.streamMap.get(second)).toBeDefined()
+  })
+
+  test('A new track stays paused for a peer that paused it', async () => {
+    const { simplePeer, peer } = await setUp()
+    const first = media('video')
+    await simplePeer.sendWebcam(first, null)
+    await peer.emit('data', JSON.stringify({ action: 'pauseConsumer', type: 'webcam', kind: 'video' }))
+    await simplePeer.sendWebcam(null, first)
+    await simplePeer.sendWebcam(media('video'), null)
+    const slot = peer.addStream.mock.calls[0][0]
+    expect(slot.getVideoTracks()[0].enabled).toBe(false)
+  })
+
+  test('Gives a peer that cannot reuse senders a new stream, as before', async () => {
+    const { simplePeer, peer, sent } = await setUp({})
+    const first = media('video')
+    await simplePeer.sendWebcam(first, null)
+    await simplePeer.sendWebcam(media('video'), first)
+    expect(peer.addStream).toHaveBeenCalledTimes(2)
+    expect(peer.removeStream).toHaveBeenCalledTimes(1)
+    expect(peer.replaceTrack).not.toHaveBeenCalled()
+    expect(actions(sent)).not.toContain('stream-tracks')
+  })
+
+  test('Announces only the tracks the peer says it is sending', async () => {
+    const { simplePeer, peer } = await setUp()
+    const native = media('audio', 'video')
+    const [audio, video] = native.getTracks()
+    const handlers: Record<string, (...args: any[]) => any> = {}
+    const other = new FakePeer() as any
+    other.send = peer.send
+    const on = other.on.bind(other)
+    other.on = (evt: string, cb: any) => {
+      if (evt === 'track') handlers.track = cb
+      return on(evt, cb)
+    }
+    other.send = vi.fn((data: string) => {
+      const { action, nonce } = JSON.parse(data)
+      if (action === 'get-stream-info') {
+        other.emit('data', JSON.stringify({ action: 'stream-info', nonce, type: 'webcam' }))
+      }
+    })
+    await simplePeer.setupPeer(other, { userIdentifier: 'other' } as any, 'other')
+    await handlers.track(audio, native)
+    await handlers.track(video, native)
+
+    const announced: any[] = []
+    simplePeer.on('stream', (e: any) => { announced.push(e) })
+    const say = async (tracks: any, extra: any = {}) => {
+      await other.emit('data', JSON.stringify({ action: 'stream-tracks', streamID: native.id, type: 'webcam', tracks, ...extra }))
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+
+    await say({ audio: true, video: false }, { audioPaused: true })
+    expect(announced.at(-1).stream.getTracks()).toEqual([audio])
+    expect(announced.at(-1).stream).not.toBe(native)
+    expect(announced.at(-1).metadata).toMatchObject({ type: 'webcam', audioPaused: true })
+
+    simplePeer.remoteStreamInfo[native.id].volume = 0.7
+    await say({ audio: false, video: false })
+    expect(simplePeer.remoteStreamInfo[native.id].volume).toBeUndefined()
+    await other.emit('data', JSON.stringify({ action: 'no-stream', type: 'webcam' }))
+    expect(announced.length).toBe(1)
+
+    // A late report from the browser must not bring the stream back
+    const onTrack = vi.fn()
+    simplePeer.on('track', onTrack)
+    await handlers.track(video, native)
+    expect(onTrack).not.toHaveBeenCalled()
+
+    await say({ audio: true, video: true })
+    expect(announced.at(-1).stream.getTracks()).toEqual([audio, video])
+    expect(simplePeer.remoteStreamInfo[native.id]).toMatchObject({ type: 'webcam', peer: other })
   })
 })
