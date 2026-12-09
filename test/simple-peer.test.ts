@@ -1083,7 +1083,7 @@ describe('Teardown and failure handling', () => {
   test('Says nothing about connections that destroy() itself cut short', async () => {
     const simplePeer = await setUp()
     let reject!: (reason: any) => void
-    simplePeer.signalClient.connect = vi.fn().mockReturnValue(new Promise((_resolve, r) => { reject = r }))
+    simplePeer.signalClient.connect = vi.fn().mockReturnValue(new Promise((_resolve, _reject) => { reject = _reject }))
     simplePeer.signalClient.emit('discover', ['remote'])
     const onError = vi.fn()
     simplePeer.on('error', onError)
@@ -1374,5 +1374,31 @@ describe('Reusing senders', () => {
     await say({ audio: true, video: true })
     expect(announced.at(-1).stream.getTracks()).toEqual([audio, video])
     expect(simplePeer.remoteStreamInfo[native.id]).toMatchObject({ type: 'webcam', peer: other })
+  })
+
+  test('Forgets a reused stream every time it is turned off', async () => {
+    const { simplePeer, peer } = await setUp()
+    peer.metadata = { userIdentifier: 'remote' }
+    const emit = async (data: any) => {
+      await peer.emit('data', JSON.stringify(data))
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+    for (let i = 0; i < 2; i++) {
+      // The browser reports the stream only the first time
+      simplePeer.remoteStreamInfo.reused = { peer, type: 'webcam', stream: media(), videoPaused: false, audioPaused: false }
+      await emit({ action: 'no-stream', type: 'webcam' })
+      expect(simplePeer.remoteStreamInfo.reused).toBeUndefined()
+    }
+  })
+
+  test('Sending a stream again replaces its volume meter instead of adding one', async () => {
+    const { simplePeer } = await setUp()
+    const stream = media('video')
+    await simplePeer.sendWebcam(stream, null)
+    const destroy = vi.fn(async () => {})
+    simplePeer.streamInfo[stream.id].destroy = destroy
+    await simplePeer.sendWebcam(stream, null)
+    expect(destroy).toHaveBeenCalledTimes(1)
+    expect(simplePeer.streams).toEqual([stream])
   })
 })

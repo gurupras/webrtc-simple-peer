@@ -1,6 +1,6 @@
 {
   "name": "@gurupras/webrtc-simple-peer",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "description": "A simple-peer implementation of AbstractWebRTC",
   "main": "./dist/frontend/simple-peer/simple-peer.cjs",
   "module": "./dist/frontend/simple-peer/simple-peer.js",

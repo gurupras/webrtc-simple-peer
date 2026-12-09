@@ -31,7 +31,7 @@ export default defineConfig({
   plugins: [
     dts({
       tsconfigPath: 'tsconfig.build.json',
-      include: ['src/frontend/simple-peer.ts']
+      include: ['src/frontend/simple-peer.ts', 'src/frontend/types.ts']
     })
   ]
 })

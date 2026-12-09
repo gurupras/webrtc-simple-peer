@@ -299,14 +299,13 @@ class SimplePeer extends AbstractWebRTC {
         switch (json.action) {
           case 'no-stream': {
             const { type } = json
-            const remoteStreamIDs = peer._remoteStreams.map(x => x.id)
+            // So that the browser reports a stream ID that comes back
             peer._remoteStreams.splice(0, peer._remoteStreams.length)
-            for (const remoteStreamID of remoteStreamIDs) {
-              const entry = this.remoteStreamInfo[remoteStreamID]
-              if (!entry || entry.type !== type) {
-                continue
+            // Not found through the list above: a reused stream is reported once
+            for (const [id, entry] of Object.entries(this.remoteStreamInfo)) {
+              if (entry.peer === peer && entry.type === type) {
+                delete this.remoteStreamInfo[id]
               }
-              delete this.remoteStreamInfo[remoteStreamID]
             }
             this.emit('no-stream', {
               peer,
@@ -630,7 +629,11 @@ class SimplePeer extends AbstractWebRTC {
       }
       if (newStream) {
         const info: StreamInfo = { type, stream: newStream }
-        this.streams.push(newStream)
+        // The same stream may be sent again, and has one entry and one meter
+        this.streamInfo[newStream.id]?.destroy?.().catch(e => this.emit('error', e))
+        if (!this.streams.includes(newStream)) {
+          this.streams.push(newStream)
+        }
         this.streamInfo[newStream.id] = info
         if (newStream.getAudioTracks()[0]) {
           metered = info
