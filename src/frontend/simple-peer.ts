@@ -591,12 +591,15 @@ class SimplePeer extends AbstractWebRTC {
         }
       }
       const { type, videoPaused, audioPaused } = json
-      for (const { stream: { id: streamID } } of this._getStreamInfo({ peer, type }, this.remoteStreamInfo)) {
-        if (streamID !== stream.id) {
-          delete this.remoteStreamInfo[streamID]
+      // No type: the sender stopped the stream before we asked about it
+      if (type) {
+        for (const { stream: { id: streamID } } of this._getStreamInfo({ peer, type }, this.remoteStreamInfo)) {
+          if (streamID !== stream.id) {
+            delete this.remoteStreamInfo[streamID]
+          }
         }
+        this.remoteStreamInfo[stream.id] = { peer, type, stream, videoPaused, audioPaused }
       }
-      this.remoteStreamInfo[stream.id] = { peer, type, stream, videoPaused, audioPaused }
       return json
     })
     return info

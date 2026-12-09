@@ -1391,6 +1391,19 @@ describe('Reusing senders', () => {
     }
   })
 
+  test('Does not record a stream the sender has already stopped', async () => {
+    const { simplePeer, peer } = await setUp()
+    const screen = { peer, type: 'screen', stream: media(), videoPaused: false, audioPaused: false }
+    simplePeer.remoteStreamInfo.screen = screen
+    // The sender no longer knows the stream by the time we ask about it
+    peer.send = vi.fn((data: string) => {
+      const { nonce } = JSON.parse(data)
+      setTimeout(() => peer.emit('data', JSON.stringify({ action: 'stream-info', nonce, type: null })), 0)
+    })
+    await simplePeer._getRemoteStreamInfo(peer, media('video'))
+    expect(Object.values(simplePeer.remoteStreamInfo)).toEqual([screen])
+  })
+
   test('Sending a stream again replaces its volume meter instead of adding one', async () => {
     const { simplePeer } = await setUp()
     const stream = media('video')
