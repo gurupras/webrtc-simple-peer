@@ -401,7 +401,8 @@ class SimplePeer extends AbstractWebRTC {
                   info.consumerVideoPaused = true
                   break
               }
-              this.emit('stream-update', { peer, metadata, data: info })
+              // `info` describes what WE send to this peer, so it is not a `stream-update` of theirs
+              this.emit('consumer-update', { peer, metadata, data: info })
             })
             break
           }
@@ -428,7 +429,8 @@ class SimplePeer extends AbstractWebRTC {
                   track.enabled = !info.videoPaused
                   break
               }
-              this.emit('stream-update', { peer, metadata, data: info })
+              // `info` describes what WE send to this peer, so it is not a `stream-update` of theirs
+              this.emit('consumer-update', { peer, metadata, data: info })
             })
             break
           }

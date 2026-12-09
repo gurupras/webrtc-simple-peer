@@ -810,7 +810,7 @@ describe('SimplePeer', () => {
           }
         })
 
-        test('Peers emit \'stream-update\' event when they receive \'pauseConsumer\'', async () => {
+        test('Peers emit \'consumer-update\' event when they receive \'pauseConsumer\'', async () => {
           let promise = new Promise<void>(resolve => {
             peer.send = vi.fn().mockImplementation((data: string) => {
               const json = JSON.parse(data)
@@ -828,7 +828,7 @@ describe('SimplePeer', () => {
           })
           const stream = new FakeMediaStream(null, { numVideoTracks: 1, numAudioTracks: 1 })
           await simplePeer.sendWebcam(stream)
-          promise = testForEvent(simplePeer, 'stream-update', { timeout: 100 }) as Promise<void>
+          promise = testForEvent(simplePeer, 'consumer-update', { timeout: 100 }) as Promise<void>
           peer.emit('data', JSON.stringify({
             action: 'pauseConsumer',
             kind,
@@ -840,6 +840,21 @@ describe('SimplePeer', () => {
           expect(data.data[consumerField]).toBeTrue()
           const info = simplePeer._getStreamInfo({ type, peer })[0]
           expect(info[consumerField]).toBeTrue()
+        })
+
+        test('A viewer pausing what we send does not look like a paused remote stream', async () => {
+          peer.send = vi.fn().mockImplementation((data: string) => {
+            const { nonce } = JSON.parse(data)
+            peer.emit('data', JSON.stringify({ action: 'stream-info', nonce, type, kind, videoPaused: false, audioPaused: false }))
+          })
+          const stream = new FakeMediaStream(null, { numVideoTracks: 1, numAudioTracks: 1 })
+          await simplePeer.sendWebcam(stream)
+          const onStreamUpdate = vi.fn()
+          simplePeer.on('stream-update', onStreamUpdate)
+          const handled = testForEvent(simplePeer, 'consumer-update', { timeout: 100 })
+          peer.emit('data', JSON.stringify({ action: 'pauseConsumer', kind, type }))
+          await handled
+          expect(onStreamUpdate).not.toHaveBeenCalled()
         })
       })
 
@@ -869,7 +884,7 @@ describe('SimplePeer', () => {
           }
         })
 
-        test('Peers emit \'stream-update\' event when they receive \'resumeConsumer\'', async () => {
+        test('Peers emit \'consumer-update\' event when they receive \'resumeConsumer\'', async () => {
           let promise = new Promise<void>(resolve => {
             peer.send = vi.fn().mockImplementation((data: string) => {
               const json = JSON.parse(data)
@@ -887,7 +902,7 @@ describe('SimplePeer', () => {
           })
           const stream = new FakeMediaStream(null, { numVideoTracks: 1, numAudioTracks: 1 })
           await simplePeer.sendWebcam(stream)
-          promise = testForEvent(simplePeer, 'stream-update', { timeout: 100 }) as Promise<void>
+          promise = testForEvent(simplePeer, 'consumer-update', { timeout: 100 }) as Promise<void>
           peer.emit('data', JSON.stringify({
             action: 'resumeConsumer',
             kind,
