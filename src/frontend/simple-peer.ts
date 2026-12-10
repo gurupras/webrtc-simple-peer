@@ -130,6 +130,8 @@ const MAX_RETRY_MS = 30000
 const STABLE_MS = 30000
 /** The reason given for turning down an offer that crossed with our own */
 const GLARE = 'ERR_GLARE'
+/** How long ICE may stay `disconnected` before the app is told. Brief gaps heal unnoticed */
+const INTERRUPTED_MS = 3000
 
 /** Where a peer's connection came from */
 interface Origin {
@@ -165,6 +167,8 @@ class SimplePeer extends AbstractWebRTC {
   private superseded: WeakSet<Peer>
   /** Keyed by user */
   private lost: Map<string, Lost>
+  /** Users whose connection we reported as interrupted */
+  private interrupted: Set<string>
   /** Socket IDs we have an offer out to, and ones we are answering */
   private dialling: Set<string>
   private accepting: Set<string>
@@ -188,6 +192,7 @@ class SimplePeer extends AbstractWebRTC {
     this.origins = new WeakMap()
     this.superseded = new WeakSet()
     this.lost = new Map()
+    this.interrupted = new Set()
     this.dialling = new Set()
     this.accepting = new Set()
     this.askedByApp = false
@@ -327,6 +332,7 @@ class SimplePeer extends AbstractWebRTC {
     for (const [user, lost] of this.lost) {
       if (!peerIDs.includes(lost.socketID)) {
         this._forget(user)
+        this.emit('peer:gone', { metadata: { userIdentifier: user } })
       } else if (lost.due) {
         lost.due = false
         due.add(lost.socketID)
@@ -626,8 +632,13 @@ class SimplePeer extends AbstractWebRTC {
         if (this.peers[peer.peerID] === peer) {
           delete this.peers[peer.peerID]
         }
+        clearTimeout(quiet)
         const wasCurrent = this.discoveryIDToPeer[discoveryID] === peer
         if (wasCurrent) {
+          // One we are replacing still owes the app a `peer:add`
+          if (!this.superseded.has(peer)) {
+            this.interrupted.delete(discoveryID)
+          }
           delete this.discoveryIDToPeer[discoveryID]
         }
         // Delete all streamInfos that we have for this peer
@@ -648,8 +659,32 @@ class SimplePeer extends AbstractWebRTC {
       peer.on('destroy', closePeer)
       peer.on('close', closePeer)
 
+      // ICE takes far longer to give up than a viewer takes to notice the picture has stopped
+      let quiet: ReturnType<typeof setTimeout> | undefined
+      peer.on('iceStateChange', (state: RTCIceConnectionState) => {
+        if (this.destroyed || this.discoveryIDToPeer[discoveryID] !== peer) {
+          return
+        }
+        if (state === 'disconnected') {
+          quiet ??= setTimeout(() => {
+            quiet = undefined
+            if (!this.destroyed && this.discoveryIDToPeer[discoveryID] === peer) {
+              this.interrupted.add(discoveryID)
+              this.emit('peer:interrupted', { peer, metadata })
+            }
+          }, INTERRUPTED_MS)
+        } else if (state === 'connected' || state === 'completed') {
+          clearTimeout(quiet)
+          quiet = undefined
+          if (this.interrupted.delete(discoveryID)) {
+            this.emit('peer:resumed', { peer, metadata })
+          }
+        }
+      })
+
       this.peers[peer.peerID] = peer
-      if (lost) {
+      // `delete` first: it has to happen either way
+      if (this.interrupted.delete(discoveryID) || lost) {
         this.emit('peer:add', { peer, metadata })
       }
 

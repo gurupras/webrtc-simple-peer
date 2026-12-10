@@ -55,7 +55,7 @@ async function create ({ myID = 'm' } = {}) {
   Object.assign(sp.signalClient, { connect, discover, peers: () => [], destroy: vi.fn() })
 
   const events: Array<[string, string]> = []
-  for (const name of ['close', 'peer:close', 'peer:add']) {
+  for (const name of ['close', 'peer:close', 'peer:add', 'peer:interrupted', 'peer:resumed', 'peer:gone']) {
     sp.on(name, ({ metadata }: any) => { events.push([name, metadata.userIdentifier]) })
   }
   const errors: any[] = []
@@ -135,7 +135,7 @@ describe('Re-establishing lost connections', () => {
   })
 
   test('Does not dial a peer that has left the room', async () => {
-    const { room, dials, discover, connected } = await create()
+    const { room, dials, discover, connected, events } = await create()
     const peer = await connected('x', 'X')
     room.delete('x')
 
@@ -145,6 +145,7 @@ describe('Re-establishing lost connections', () => {
     expect(dials).toHaveLength(1)
     // One at join, one to find out
     expect(discover).toHaveBeenCalledTimes(2)
+    expect(events[events.length - 1]).toEqual(['peer:gone', 'X'])
   })
 
   test('Backs off up to 30s, without reporting an error for each try', async () => {
@@ -295,6 +296,63 @@ describe('Re-establishing lost connections', () => {
     expect(sp.discoveryIDToPeer.X).toBe(peer)
     expect(dials).toHaveLength(1)
     expect(events[events.length - 1]).toEqual(['peer:add', 'X'])
+  })
+
+  describe('A connection that goes quiet', () => {
+    const ice = async (peer: any, state: string) => { await peer.emit('iceStateChange', state); await tick() }
+
+    test('Is reported after 3s, and so is its return', async () => {
+      const { events, connected } = await create()
+      const peer = await connected('x', 'X')
+
+      await ice(peer, 'disconnected')
+      await tick(2999)
+      expect(events).toEqual([])
+      await tick(1)
+      expect(events).toEqual([['peer:interrupted', 'X']])
+
+      await ice(peer, 'connected')
+      expect(events.slice(1)).toEqual([['peer:resumed', 'X']])
+    })
+
+    test('Says nothing about a blip', async () => {
+      const { events, connected } = await create()
+      const peer = await connected('x', 'X')
+
+      await ice(peer, 'disconnected')
+      await tick(2000)
+      await ice(peer, 'connected')
+      await tick(10_000)
+
+      expect(events).toEqual([])
+    })
+
+    test('Becomes a loss, then a return, if it fails', async () => {
+      const { events, dials, connected } = await create()
+      const peer = await connected('x', 'X')
+
+      await ice(peer, 'disconnected')
+      await tick(3000)
+      await peer.fail()
+      await tick(1000)
+      dials[1].resolve()
+      await tick()
+
+      expect(events.map(e => e[0])).toEqual(['peer:interrupted', 'close', 'peer:close', 'peer:add'])
+    })
+
+    test('Is over once another connection takes its place', async () => {
+      const { events, connected, offer } = await create()
+      const peer = await connected('x', 'X')
+      await ice(peer, 'disconnected')
+      await tick(3000)
+
+      const { succeed } = offer('x', 'X')
+      succeed()
+      await tick()
+
+      expect(events.map(e => e[0])).toEqual(['peer:interrupted', 'close', 'peer:add'])
+    })
   })
 
   describe('Offers that cross', () => {
