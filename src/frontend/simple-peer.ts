@@ -123,6 +123,32 @@ function currentView ({ tracks, state }: IncomingStream): MediaStream | undefine
   return live.length ? new MediaStream(live) : undefined
 }
 
+/** Delays between tries at a lost peer, doubling up to the maximum */
+const RETRY_MS = 1000
+const MAX_RETRY_MS = 30000
+/** A connection that lasted this long has its next loss retried from the start */
+const STABLE_MS = 30000
+/** The reason given for turning down an offer that crossed with our own */
+const GLARE = 'ERR_GLARE'
+
+/** Where a peer's connection came from */
+interface Origin {
+  /** The peer's socket ID, which is what the signalling server lists */
+  socketID: string
+  since: number
+  /** Tries it took, to carry on from if it does not last */
+  attempts: number
+}
+
+/** A peer we were connected to and are trying to get back */
+interface Lost {
+  socketID: string
+  attempts: number
+  /** Its delay is over: dial it if the room still has it */
+  due: boolean
+  timer?: ReturnType<typeof setTimeout>
+}
+
 class SimplePeer extends AbstractWebRTC {
   peers: { [peerID: string]: Peer }
   discoveryIDToPeer: { [discoveryID: string]: Peer }
@@ -134,6 +160,17 @@ class SimplePeer extends AbstractWebRTC {
   /** Clients replaced by `updateSocket`. Their peers live on until `destroy` */
   private retiredSignalClients: SimpleSignalClient[]
   private destroyed: boolean
+  private origins: WeakMap<Peer, Origin>
+  /** Peers we close ourselves to make way for a new connection */
+  private superseded: WeakSet<Peer>
+  /** Keyed by user */
+  private lost: Map<string, Lost>
+  /** Socket IDs we have an offer out to, and ones we are answering */
+  private dialling: Set<string>
+  private accepting: Set<string>
+  /** Why we asked who is in the room, to know whom to dial from the answer */
+  private askedByApp: boolean
+  private askedToReconnect: boolean
   volumesEventInterval?: NodeJS.Timeout
 
   constructor (options: CustomSimplePeerOptions, socket: SignalSocket, userIdentifier: string) {
@@ -148,6 +185,13 @@ class SimplePeer extends AbstractWebRTC {
     this.lock = new AsyncLock()
     this.retiredSignalClients = []
     this.destroyed = false
+    this.origins = new WeakMap()
+    this.superseded = new WeakSet()
+    this.lost = new Map()
+    this.dialling = new Set()
+    this.accepting = new Set()
+    this.askedByApp = false
+    this.askedToReconnect = false
   }
 
   get signalClient () {
@@ -188,6 +232,7 @@ class SimplePeer extends AbstractWebRTC {
       const options = this.options as CustomSimplePeerOptions
       const { peerOpts } = options
       const connect = async (peerID: string) => {
+        this.dialling.add(peerID)
         try {
           const { peer, metadata }: { peer: Instance, metadata: Metadata } = await signalClient.connect(peerID, {
             userIdentifier,
@@ -195,12 +240,18 @@ class SimplePeer extends AbstractWebRTC {
           }, {
             ...peerOpts
           })
-          await this.setupPeer(peer, metadata, metadata.userIdentifier)
-        } catch (e) {
-          this._connectionFailed(signalClient, peerID, e)
+          await this.setupPeer(peer, metadata, metadata.userIdentifier, peerID)
+        } catch (e: any) {
+          // Not failures: we are answering their offer instead, or will try again
+          const retrying = [...this.lost.values()].some(lost => lost.socketID === peerID)
+          if (e?.metadata?.code !== GLARE && !retrying) {
+            this._connectionFailed(signalClient, peerID, e)
+          }
+        } finally {
+          this.dialling.delete(peerID)
         }
       }
-      for (const peerID of peerIDs) {
+      for (const peerID of this._peersToDial(peerIDs)) {
         connect(peerID)
       }
       this.emit('discover:complete')
@@ -209,14 +260,22 @@ class SimplePeer extends AbstractWebRTC {
     signalClient.on('request', async (request: Request) => {
       const options = this.options as CustomSimplePeerOptions
       const { peerOpts } = options
-      const { metadata: { userIdentifier: remoteUserIdentifier } } = request
+      const { initiator, metadata: { userIdentifier: remoteUserIdentifier } } = request
+      // Our offers crossed. Both sides keep the one from the lower socket ID
+      if (this.dialling.has(initiator) && (this.socket as { id?: string }).id! < initiator) {
+        request.reject({ code: GLARE })
+        return
+      }
       const oldPeer = this.discoveryIDToPeer[remoteUserIdentifier]
+      const oldOrigin = oldPeer && this.origins.get(oldPeer)
       if (oldPeer) {
+        this.superseded.add(oldPeer)
         try {
           oldPeer.destroy()
         } catch (e) {
         }
       }
+      this.accepting.add(initiator)
       try {
         const { peer, metadata } = await request.accept({
           userIdentifier,
@@ -224,9 +283,15 @@ class SimplePeer extends AbstractWebRTC {
         }, {
           ...peerOpts
         })
-        await this.setupPeer(peer as Peer, metadata, remoteUserIdentifier)
+        await this.setupPeer(peer as Peer, metadata, remoteUserIdentifier, initiator)
       } catch (e) {
+        // We gave up a connection for this one
+        if (oldOrigin && signalClient === this._signalClient && !this.discoveryIDToPeer[remoteUserIdentifier]) {
+          this._peerLost(oldPeer, remoteUserIdentifier, { ...oldOrigin, socketID: initiator })
+        }
         this._connectionFailed(signalClient, remoteUserIdentifier, e)
+      } finally {
+        this.accepting.delete(initiator)
       }
     })
 
@@ -250,6 +315,75 @@ class SimplePeer extends AbstractWebRTC {
   }
 
   /**
+   * Of the socket IDs in the room, the ones to make an offer to
+   * @private
+   */
+  _peersToDial (peerIDs: string[]): string[] {
+    const onlyLost = this.askedToReconnect && !this.askedByApp
+    this.askedByApp = false
+    this.askedToReconnect = false
+
+    const due = new Set<string>()
+    for (const [user, lost] of this.lost) {
+      if (!peerIDs.includes(lost.socketID)) {
+        this._forget(user)
+      } else if (lost.due) {
+        lost.due = false
+        due.add(lost.socketID)
+      }
+    }
+    const connected = new Set(Object.values(this.peers).map(peer => this.origins.get(peer)?.socketID))
+    return peerIDs.filter(id => (!onlyLost || due.has(id)) && !this.dialling.has(id) && !this.accepting.has(id) && !connected.has(id))
+  }
+
+  /**
+   * A connection went away without our asking for it to
+   * @private
+   */
+  _peerLost (peer: Peer, user: string, { socketID, since, attempts }: Origin): void {
+    this._forget(user)
+    const lost: Lost = { socketID, attempts: Date.now() - since < STABLE_MS ? attempts : 0, due: false }
+    this.lost.set(user, lost)
+    this._retryLater(user, lost)
+    this.emit('peer:close', { peer, metadata: peer.metadata })
+  }
+
+  /**
+   * @private
+   */
+  _retryLater (user: string, lost: Lost, delay = Math.min(RETRY_MS * 2 ** lost.attempts, MAX_RETRY_MS)): void {
+    // Spread out, as everyone who lost the same peer starts at the same moment
+    lost.timer = setTimeout(() => this._retry(user, lost), delay * (0.75 + Math.random() / 2))
+  }
+
+  /**
+   * Ask whether a lost peer is still in the room. The answer dials it
+   * @private
+   */
+  _retry (user: string, lost: Lost): void {
+    const offline = (this.socket as { connected?: boolean }).connected === false
+    if (offline || this.dialling.has(lost.socketID) || this.accepting.has(lost.socketID)) {
+      this._retryLater(user, lost, RETRY_MS)
+      return
+    }
+    lost.attempts++
+    lost.due = true
+    // Set up before asking, in case there is no answer
+    this._retryLater(user, lost)
+    this.askedToReconnect = true
+    this.signalClient.discover()
+  }
+
+  /**
+   * Stop trying for a user
+   * @private
+   */
+  _forget (user: string): void {
+    clearTimeout(this.lost.get(user)?.timer)
+    this.lost.delete(user)
+  }
+
+  /**
    * Set up the interval for emitting volume events
    */
   setupVolumesEvent (): void {
@@ -269,6 +403,7 @@ class SimplePeer extends AbstractWebRTC {
    */
   async discover (): Promise<void> {
     const promise = this.once('discover:complete')
+    this.askedByApp = true
     this.signalClient.discover()
     await promise
   }
@@ -276,7 +411,7 @@ class SimplePeer extends AbstractWebRTC {
   /**
    * Set up a new peer connection
    */
-  async setupPeer (peerRaw: Instance, metadata: Metadata, discoveryID: string): Promise<void> {
+  async setupPeer (peerRaw: Instance, metadata: Metadata, discoveryID: string, socketID?: string): Promise<void> {
     await this.lock.acquire('peers', async () => {
       const peer = peerRaw as Peer
       // It can close, or we can be destroyed, while this waits for the lock.
@@ -289,6 +424,11 @@ class SimplePeer extends AbstractWebRTC {
       this.discoveryIDToPeer[discoveryID] = peer
       peer.streamMap = new Map()
       peer.metadata = metadata
+      const lost = this.lost.get(discoveryID)
+      this._forget(discoveryID)
+      if (socketID) {
+        this.origins.set(peer, { socketID, since: Date.now(), attempts: lost?.attempts ?? 0 })
+      }
       peer.on('data', async (data: string | Buffer) => {
         let json: any
         try {
@@ -446,6 +586,11 @@ class SimplePeer extends AbstractWebRTC {
       const events = ['connect', 'close', 'signal', 'destroy', 'error', 'data']
       events.forEach(evt => {
         peer.on(evt, (data: any) => {
+          // Its replacement is already in place, and this would be taken for that closing
+          const current = this.discoveryIDToPeer[discoveryID]
+          if ((evt === 'close' || evt === 'destroy') && current && current !== peer) {
+            return
+          }
           this.emit(evt, { peer, metadata, data })
         })
       }, this)
@@ -481,7 +626,8 @@ class SimplePeer extends AbstractWebRTC {
         if (this.peers[peer.peerID] === peer) {
           delete this.peers[peer.peerID]
         }
-        if (this.discoveryIDToPeer[discoveryID] === peer) {
+        const wasCurrent = this.discoveryIDToPeer[discoveryID] === peer
+        if (wasCurrent) {
           delete this.discoveryIDToPeer[discoveryID]
         }
         // Delete all streamInfos that we have for this peer
@@ -493,11 +639,19 @@ class SimplePeer extends AbstractWebRTC {
         }
         peer.streamMap.forEach(releaseClonedStream)
         peer.streamMap.clear()
+
+        const origin = this.origins.get(peer)
+        if (wasCurrent && origin && !this.destroyed && !this.superseded.has(peer)) {
+          this._peerLost(peer, discoveryID, origin)
+        }
       }
       peer.on('destroy', closePeer)
       peer.on('close', closePeer)
 
       this.peers[peer.peerID] = peer
+      if (lost) {
+        this.emit('peer:add', { peer, metadata })
+      }
 
       for (const stream of this.streams) {
         // Gone if we were destroyed part way through
@@ -1062,6 +1216,9 @@ class SimplePeer extends AbstractWebRTC {
   async destroy (): Promise<void> {
     this.destroyed = true
     clearInterval(this.volumesEventInterval)
+    for (const user of [...this.lost.keys()]) {
+      this._forget(user)
+    }
     // Our own streams hold the volume meters: collect them before forgetting them
     const promises = Object.values(this.streamInfo).map(entry => entry.destroy?.())
     this.streams = []
